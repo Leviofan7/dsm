@@ -8,7 +8,8 @@
       "extra_mcps": [
         "fs-tools",
         "coder-gate-tools",
-        "deepseek-harness"
+        "deepseek-harness",
+        "codex"
       ]
     },
     "heavy": {
@@ -18,7 +19,8 @@
       "extra_mcps": [
         "gemini-cli-mcp",
         "coder-gate-tools",
-        "deepseek-harness"
+        "deepseek-harness",
+        "codex"
       ]
     }
   },
@@ -28,13 +30,17 @@
         "gemma4-26b",
         "deepseek-chat"
       ],
-      "extra_mcps": []
+      "extra_mcps": [
+        "codex"
+      ]
     },
     "heavy": {
       "models": [
         "deepseek-chat"
       ],
-      "extra_mcps": []
+      "extra_mcps": [
+        "codex"
+      ]
     }
   },
   "web_researcher": {
@@ -64,7 +70,8 @@
         "deepseek-chat"
       ],
       "extra_mcps": [
-        "coder-gate-tools"
+        "coder-gate-tools",
+        "codex"
       ]
     },
     "heavy": {
@@ -72,7 +79,8 @@
         "deepseek-chat"
       ],
       "extra_mcps": [
-        "coder-gate-tools"
+        "coder-gate-tools",
+        "codex"
       ]
     }
   },
@@ -82,14 +90,18 @@
         "gemma4-26b",
         "deepseek-chat"
       ],
-      "extra_mcps": []
+      "extra_mcps": [
+        "codex"
+      ]
     },
     "heavy": {
       "models": [
         "claude-sonnet",
         "deepseek-chat"
       ],
-      "extra_mcps": []
+      "extra_mcps": [
+        "codex"
+      ]
     }
   },
   "news_extractor": {

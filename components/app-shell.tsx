@@ -11,6 +11,7 @@ import { ResizeHandle, useResizablePanel } from "@/components/ui/panel"
 const nav = [
   { href: "/", label: "Data Sources", icon: Database },
   { href: "/chat", label: "Chat", icon: MessagesSquare },
+  { href: "/openai", label: "OpenAI", icon: Sparkles },
   { href: "/analytics", label: "Analytics", icon: BarChart2 },
   { href: "/agents", label: "Agents", icon: Bot },
   { href: "/users", label: "Users", icon: Shield },

@@ -1,5 +1,7 @@
 # data-sources-management
 
+Интеграция OpenAI через подписку ChatGPT / Codex: [настройка панели `/openai`](о%20проекте/OpenAI%20через%20подписку.md).
+
 ## Getting Started
 
 First, run the development server:

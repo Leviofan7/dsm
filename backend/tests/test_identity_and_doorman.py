@@ -53,6 +53,9 @@ class FakeLLM:
         # Настоящая реализация: «не имею доступа»/«у меня нет доступа» и т.п.
         return llm_manager.LLMManager._detect_stub(self, text)
 
+    def _detect_trivial(self, text):
+        return llm_manager.LLMManager._detect_trivial(self, text)
+
 
 def _events(raw_events: list[str]) -> list[dict]:
     out = []

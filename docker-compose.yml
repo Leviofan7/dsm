@@ -33,6 +33,7 @@ services:
       - ./backend/chroma_data:/app/chroma_data:rw
       - ./backend/contextus.db:/app/contextus.db:rw
       - claude_home:/root/.claude
+      - codex_home:/root/.codex
     depends_on:
       - redis
     extra_hosts:
@@ -99,6 +100,7 @@ services:
       - ./backend/chroma_data:/app/chroma_data:rw
       - ./backend/contextus.db:/app/contextus.db:rw
       - claude_home:/root/.claude
+      - codex_home:/root/.codex
     depends_on:
       - redis
     extra_hosts:
@@ -108,4 +110,5 @@ services:
 volumes:
   chrome-profile:
   claude_home:
+  codex_home:
   redis_data:

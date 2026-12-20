@@ -154,7 +154,10 @@ class BaseAgent:
 
                 # Отказ модели — это НЕ успех. В веб-пути раньше он уходил как обычный result,
                 # журнал писал «success», и self_review показывал «отклонений нет».
-                is_stub = bool(text) and self.llm._detect_stub(text)
+                # Квитанция «ОК» вместо делегирования — тот же класс сбоя.
+                is_stub = bool(text) and (
+                    self.llm._detect_stub(text) or self.llm._detect_trivial(text)
+                )
 
                 # Две причины попросить модель переделать ответ:
                 #   1) она отказалась (заглушка);
@@ -194,6 +197,12 @@ class BaseAgent:
 
                 if is_stub:
                     self.final_status = "stub_response"
+                    if self.llm._detect_trivial(text):
+                        # Голое «ОК»/«готово» вместо делегирования — не результат, а сбой.
+                        text = (
+                            "*(Модель вернула пустой ответ вместо делегирования задачи. "
+                            "Переформулируйте запрос и попробуйте снова.)*"
+                        )
                     yield f'data: {json.dumps({"type": "step", "step": "stub_response", "message": "Модель ответила отказом вместо выполнения задачи"})}\n\n'
                 elif force_action:
                     # Просили действовать — модель ограничилась вопросами. Это не «успех».

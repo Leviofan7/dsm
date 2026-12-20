@@ -145,3 +145,47 @@ async def test_antiloop_does_not_fire_on_successful_results():
 
     # 15 раундов стандартного цикла — anti-loop не должен вмешиваться
     assert len(calls) == 15, f"Ложное срабатывание anti-loop, вызовов: {len(calls)}"
+
+
+@pytest.mark.asyncio
+async def test_round_limit_wraps_up_with_final_answer():
+    """Исчерпание max_tool_rounds — не тупик: финальный вызов без инструментов собирает итог.
+
+    Реальный случай (задача 3c550304): модель на 15-м раунде публиковала артефакт,
+    но не успевала написать итог. Wrap-up даёт ей последний шанс без инструментов.
+    """
+    round_calls = 0
+
+    async def mock_chat(model, messages, tools=None):
+        nonlocal round_calls
+        if tools is None:
+            has_tool_msgs = any(m.get("role") == "tool" for m in messages)
+            if not has_tool_msgs:
+                # фаза плана (первый вызов без инструментов)
+                return {"choices": [{"message": {"role": "assistant", "content": '{"steps": ["прочитать"]}'}}]}
+            # wrap-up после исчерпания раундов
+            return {"choices": [{"message": {"role": "assistant", "content": "ИТОГ: архитектура описана."}}]}
+        round_calls += 1
+        return _fake_openai_response("read_file", {"relative_path": f"file_{round_calls}.py"})
+
+    class SuccessMCP(FakeMCP):
+        async def call_tool(self, tool_name, arguments, meta=None):
+            self.calls.append((tool_name, arguments))
+            return json.dumps({"content": f"data {arguments.get('relative_path')}"})
+
+    manager = LLMManager()
+    manager.registry = MockRegistry()
+    manager.mcp = SuccessMCP()
+    manager._chat = mock_chat
+
+    events = []
+    async for ev in manager.execute_stream("прочитай файл", [], [], target_agent="probe"):
+        events.append(ev)
+
+    assert round_calls == 15, f"Ожидалось 15 раундов инструментов, было {round_calls}"
+    final_answer = "".join(
+        json.loads(e.replace("data: ", "").strip()).get("content", "")
+        for e in events if '"type": "result"' in e
+    )
+    assert "ИТОГ" in final_answer
+    assert "Превышен лимит раундов" not in final_answer

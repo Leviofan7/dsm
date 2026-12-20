@@ -117,6 +117,7 @@ DEFAULT_SERVER_META: dict[str, Any] = {
     "engine_type": "tool",
     "required_provider": None,
     "requires_bin": None,
+    "requires_auth": None,   # например, "codex": нужен сохранённый вход ChatGPT
 }
 
 SERVER_META: dict[str, dict] = {
@@ -129,6 +130,13 @@ SERVER_META: dict[str, dict] = {
         "engine_type": "cli_engine",
         "required_provider": "deepseek",
         "requires_bin": "node",
+    },
+    "codex": {
+        # ChatGPT/Codex по подписке владельца (Codex CLI app-server).
+        "engine_type": "cli_engine",
+        "required_provider": None,
+        "requires_bin": "codex",
+        "requires_auth": "codex",
     },
     "coder": {
         # run_claude_coder резолвит модель по собственной цепочке 'coding'
@@ -156,12 +164,23 @@ def _probe_binary(binary: str | None) -> bool:
     return shutil.which(binary) is not None
 
 
+def _probe_auth(kind: str | None) -> bool:
+    """Проверяет наличие авторизации для CLI-движка (None → проверять нечего)."""
+    if not kind:
+        return True
+    if kind == "codex":
+        from services import codex_subscription
+        return codex_subscription.auth_present()
+    return True
+
+
 def is_server_available(name: str) -> bool:
     """
-    Доступен ли сервер на уровне окружения: нужный бинарник найден в PATH.
+    Доступен ли сервер на уровне окружения: бинарник в PATH и (если нужно) авторизация.
     Недоступные CLI-движки просто исключаются из tool-списка, без ошибок.
     """
-    return _probe_binary(server_meta(name).get("requires_bin"))
+    meta = server_meta(name)
+    return _probe_binary(meta.get("requires_bin")) and _probe_auth(meta.get("requires_auth"))
 
 
 class MCPManager:
@@ -378,10 +397,11 @@ class MCPManager:
                 "name": name,
                 "tools": sorted(tools_by_server.get(name, [])),
                 "active": name in self._sessions,
-                "available": _probe_binary(meta.get("requires_bin")),
+                "available": is_server_available(name),
                 "engine_type": meta["engine_type"],
                 "required_provider": meta.get("required_provider"),
                 "requires_bin": meta.get("requires_bin"),
+                "requires_auth": meta.get("requires_auth"),
             })
         return status
 

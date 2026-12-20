@@ -683,8 +683,12 @@ export function ChatInterface() {
         setAgentSteps([])
         if (currentContent || finalSteps.length > 0) {
           const contentToSave = currentContent || "*(Выполнение завершено без текстового ответа)*"
+          // Уникальный временный id: по нему будем заменять ТОЛЬКО это сообщение после сохранения.
+          // Раньше замена шла по совпадению текста, и при двух одинаковых ответах агента оба
+          // получали один и тот же DB-id → дубликат ключа у React («two children with the same key»).
+          const tempId = `a_${Date.now()}`
           setMessages((prev) => [...prev, {
-            id: `a_${Date.now()}`,
+            id: tempId,
             role: "assistant",
             content: contentToSave,
             timestamp: Date.now(),
@@ -700,7 +704,7 @@ export function ChatInterface() {
             })
             if (dbRes.ok) {
               const dbData = await dbRes.json()
-              setMessages((prev) => prev.map(m => (m.content === contentToSave && m.role === "assistant") ? { ...m, id: dbData.id, steps: finalSteps } : m))
+              setMessages((prev) => prev.map(m => m.id === tempId ? { ...m, id: dbData.id, steps: finalSteps } : m))
               // Сервер теперь знает и вопрос, и ответ со шагами — приводим чат к его
               // состоянию, чтобы никакие гонки/ремоунты не оставили «половину» диалога
               if (userPersistedRef.current) await fetchMessages(activeConvId)

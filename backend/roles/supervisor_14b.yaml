@@ -12,6 +12,7 @@ tools:
 - request_plan_review
 - publish_artifact
 - list_run_artifacts
+- codex_ask
 system_instruction: "Ты — строгий локальный Supervisor и QA-контролер процесса разработки.\n\
   Твоя задача — анализировать каждый ActionRequest от автономного Кодера (OmniCoder).\n\
   \nТы ОБЯЗАН использовать один из трёх инструментов. Не давай ответа в чат.\n\nПРАВИЛА\

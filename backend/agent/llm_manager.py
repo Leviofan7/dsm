@@ -50,6 +50,8 @@ from services.role_permissions import CALLER_ROLE_META_KEY
 # Имена artifacts-тулов берём из сервиса, чтобы список не расползался копиями.
 from services.mcp_meta import CALLER_TASK_META_KEY
 from services.artifacts import ARTIFACT_TOOLS
+# MCP-сервер `codex`: тулам нужен id прогона, чтобы сохранить ответ артефактом.
+from services.codex_subscription import CODEX_TOOLS
 # Здоровье провайдеров: классификация сбоя и кулдаун вместо вечного «available = False».
 from services import provider_health as provider_health_service
 # Identity-контекст системы: один и тот же блок во всех ролях (ТЗ «живое окружение», п.1).
@@ -1557,7 +1559,7 @@ class LLMManager:
                         if not st_result or st_result.strip() == "":
                             is_failed = True
                             st_result = "Ошибка: Агент вернул пустой ответ"
-                        if self._detect_stub(st_result):
+                        if self._detect_stub(st_result) or self._detect_trivial(st_result):
                             is_failed = True
                             stub_response = True
                         break
@@ -1626,9 +1628,27 @@ class LLMManager:
                             is_failed = True
                     # Продолжаем loop — модель увидит результаты инструментов и напишет финальный ответ
                 else:
-                    # Превышен max_tool_rounds — принудительное завершение
-                    is_failed = True
-                    st_result = st_result or "Ошибка: превышен лимит раундов инструментов"
+                    # Превышен max_tool_rounds — не тупик: просим модель подвести итог
+                    # по уже собранным данным, без инструментов.
+                    exec_messages.append({
+                        "role": "user",
+                        "content": (
+                            "[System: Лимит вызовов инструментов исчерпан, инструменты отключены. "
+                            "Сформулируй итог шага по уже полученным данным: что выяснено, какие выводы; "
+                            "если информации не хватает — перечисли, чего именно.]"
+                        ),
+                    })
+                    wrap_text = ""
+                    try:
+                        wrap_resp = await self._chat(st_model, exec_messages, tools=None)
+                        wrap_text = self._extract_text(st_model, wrap_resp) if wrap_resp else ""
+                    except Exception as e:  # noqa: BLE001 — финальная попытка не должна ронять шаг
+                        logger.error(f"Wrap-up подзадачи '{st.topic}' не удался: {e}")
+                    if wrap_text.strip() and not self._detect_stub(wrap_text) and not self._detect_trivial(wrap_text):
+                        st_result = wrap_text
+                    else:
+                        is_failed = True
+                        st_result = st_result or "Ошибка: превышен лимит раундов инструментов"
 
                 
                 all_results.append(f"Шаг '{st.topic}' (Роль {target_role}):\n{st_result}")
@@ -1778,7 +1798,7 @@ class LLMManager:
                     "content": "ПЛАН:\n" + "\n".join(f"{i + 1}. {s}" for i, s in enumerate(plan_steps)),
                 })
 
-        final_text = "ОК"
+        final_text = ""
         final_status = "success"
         executed_tool_names: list[str] = []
         stub_retried = False
@@ -1819,35 +1839,65 @@ class LLMManager:
                     # Already streamed as thought_chunks — re-emit as result so it shows in the message bubble
                     final_text = ollama_streamed_content
                 else:
-                    final_text = agent_thought or "ОК"
+                    final_text = agent_thought or ""
 
-                # ── Детектор «ответ вместо действия» ──────────────────────
-                # Раньше стандартный цикл принимал описание работы за работу: прогон
-                # b12377c8 вернул код в блоке «я бы вызвал publish_artifact», получил
-                # status=success и ноль артефактов. Здесь — одна корректирующая
-                # попытка, после неё честный статус `stub_response`.
-                if tools and self._detect_stub(final_text) and not stub_retried:
+                # ── Детектор «ответ вместо действия» и «квитанции вместо результата» ──
+                # Раньше стандартный цикл принимал описание работы за работу (прогон b12377c8)
+                # и пустое «ОК» за выполненную задачу: модель после read_file отвечала «ОК»,
+                # цикл писал status=success и отдавал пользователю одно слово вместо результата.
+                # Здесь — одна корректирующая попытка, после неё честный статус `stub_response`.
+                is_stub = bool(tools) and self._detect_stub(final_text)
+                is_trivial = bool(tools) and self._detect_trivial(final_text)
+                is_empty = not final_text.strip()
+
+                if tools and not stub_retried and (is_stub or is_trivial or is_empty):
                     stub_retried = True
-                    yield sse_step(
-                        "stub_retry",
-                        "Модель ответила описанием вместо действия — требую выполнить вызов",
-                    )
-                    messages.append({"role": "assistant", "content": final_text})
-                    messages.append({
-                        "role": "user",
-                        "content": (
+                    if is_empty:
+                        reason = "Модель не сформировала текст — требую ответ"
+                    elif is_trivial:
+                        reason = "Модель ответила «ОК» вместо результата — требую итоговый ответ"
+                    else:
+                        reason = "Модель ответила описанием вместо действия — требую выполнить вызов"
+                    yield sse_step("stub_retry", reason)
+
+                    if executed_tool_names:
+                        # Инструменты уже вызывались — от модели ждут СОДЕРЖАТЕЛЬНЫЙ итог,
+                        # а не квитанцию «ОК». Заставлять снова вызывать инструменты нельзя:
+                        # работа уже сделана, нужен отчёт.
+                        correction = (
+                            "[System: Ты уже выполнил вызовы инструментов, но не отдал результат. "
+                            "Дай ПОЛНЫЙ итоговый ответ: что сделано, какие получены данные/файлы, "
+                            "какие выводы. Запрещено отвечать «ОК», «готово», «сделано» или пустым "
+                            "сообщением — пользователь ждёт содержательный результат работы.]"
+                        )
+                    else:
+                        correction = (
                             "[System: Ты описал действие вместо того, чтобы его выполнить. "
                             "У тебя есть инструменты — вызови нужный СЕЙЧАС, в этом же ответе. "
                             "Запрещены формулировки «я бы вызвал», «в реальном окружении я бы», "
                             "«как LLM я не могу», «вот код, который нужно запустить». "
                             "Если инструмент недоступен — вызови его и покажи реальную ошибку.]"
-                        ),
-                    })
+                        )
+                    if final_text.strip():
+                        messages.append({"role": "assistant", "content": final_text})
+                    messages.append({"role": "user", "content": correction})
                     continue
 
-                if tools and self._detect_stub(final_text):
+                if is_stub or is_trivial:
                     final_status = "stub_response"
-                    yield sse_step("stub_response", "Модель ответила отказом вместо выполнения задачи")
+                    if is_trivial:
+                        # Не отдаём пользователю голое «ОК» даже в случае отказа:
+                        # это выглядит как сбой, а не как честный результат.
+                        final_text = (
+                            f"*(Модель вернула пустой ответ «{final_text.strip()}» вместо результата — "
+                            "задача не выполнена. Уточните задачу или перезапустите.)*"
+                        )
+                    yield sse_step("stub_response", "Модель ответила отказом/квитанцией вместо выполнения задачи")
+                elif is_empty:
+                    # Без инструментов пустой ответ — деградация модели, а не «успех».
+                    # Показываем честный текст вместо фальшивого «ОК».
+                    final_text = "*(Модель не сформировала ответ)*"
+                    final_status = "stub_response" if tools else "success"
                 else:
                     final_status = "success"
 
@@ -1987,6 +2037,44 @@ class LLMManager:
 
             if no_progress_stop:
                 break
+        else:
+            # Лимит раундов исчерпан. Модель могла быть буквально на последнем шаге:
+            # на 15-м раунде она уже публиковала артефакт, но не успела написать итог.
+            # Раньше цикл либо проваливался с дефолтным «ОК»/success, либо возвращал тупик
+            # («Превышен лимит раундов») — задача обрывалась, хотя все данные были собраны.
+            # Здесь — ОДИН финальный вызов БЕЗ инструментов: модель обязана собрать ответ
+            # из уже прочитанного.
+            yield sse_step(
+                "wrap_up",
+                f"Лимит раундов ({max_tool_rounds}) исчерпан — формирую итоговый ответ по собранным данным",
+            )
+            messages.append({
+                "role": "user",
+                "content": (
+                    "[System: Лимит вызовов инструментов исчерпан, инструменты отключены. "
+                    "НЕ пытайся вызвать инструменты. Сформулируй итоговый ответ по уже полученной "
+                    "информации: что удалось выяснить, какие файлы/данные прочитаны, какие выводы. "
+                    "Если информации не хватило — прямо перечисли, чего не хватает. "
+                    "Пустых ответов «ОК»/«готово» быть не должно.]"
+                ),
+            })
+            wrap_text = ""
+            try:
+                wrap_resp = await self._chat(model, messages, tools=None)
+                wrap_text = self._extract_text(model, wrap_resp) if wrap_resp else ""
+            except Exception as e:  # noqa: BLE001 — финальная попытка не должна ронять прогон
+                logger.error(f"Wrap-up после лимита раундов не удался: {e}")
+
+            if wrap_text.strip() and not self._detect_stub(wrap_text) and not self._detect_trivial(wrap_text):
+                final_text = wrap_text
+                final_status = "success"
+            else:
+                final_status = "timeout"
+                final_text = (
+                    f"⚠️ Превышен лимит раундов ({max_tool_rounds}): модель так и не сформировала "
+                    "итоговый ответ. Задача не завершена — уточните её или перезапустите."
+                )
+                yield sse_step("timeout", "Превышен лимит раундов инструментов")
 
         # ── Телеметрия исполнителя ────────────────────────────────────
         # До этого трейс писал только швейцар: на прогон 87304239 в базе было 2 строки
@@ -2357,6 +2445,14 @@ class LLMManager:
                 meta[CALLER_TASK_META_KEY] = str(task_id)
             return meta
 
+        if tool_name in CODEX_TOOLS:
+            # Codex сохраняет свой ответ артефактом прогона: id идёт тем же _meta,
+            # что и у artifacts-инструментов (модель его не видит и не подделает).
+            meta = {CALLER_ROLE_META_KEY: (role or "").strip()}
+            if task_id:
+                meta[CALLER_TASK_META_KEY] = str(task_id)
+            return meta
+
         return None
 
     async def _call_tool(
@@ -2527,6 +2623,23 @@ class LLMManager:
         ]
         text_lower = text.lower()
         return any(re.search(p, text_lower) for p in patterns)
+
+    #: Слова-квитанции: модель отвечает «ОК»/«готово» вместо результата. Такой ответ —
+    #: не выполненная задача, а пустое подтверждение (ровно симптом «ОК» в чате).
+    _TRIVIAL_ANSWER_RE = re.compile(
+        r"^(ок|окей|ок,?\s*все|ok|okay|готово|выполнено|сделано|сделал|готов|"
+        r"выполнил|завершено|завершил|done|finished|completed)[.!…,\s]*$",
+        re.IGNORECASE,
+    )
+
+    def _detect_trivial(self, text: str) -> bool:
+        """Тривиальный ответ-квитанция («ОК», «готово», «сделано») — не результат работы."""
+        if not text:
+            return False
+        stripped = re.sub(r"\s+", " ", (text or "").strip())
+        # Ссылаемся на regex по имени класса: метод вызывается и как `self._detect_trivial`,
+        # и как `LLMManager._detect_trivial(fake_llm, text)` из тестовых двойников.
+        return len(stripped) <= 24 and bool(LLMManager._TRIVIAL_ANSWER_RE.match(stripped))
 
     async def _verify_tool_call(self, tool_name: str, tool_args: dict, result_text: str) -> tuple[bool | None, str | None]:
         """Проверяет side-effects выполненного инструмента."""

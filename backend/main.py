@@ -353,6 +353,8 @@ async def sliding_session_ttl(request: Request, call_next):
 # ── Роутеры ───────────────────────────────────────────────────────
 from api.action_requests import router as action_requests_router
 app.include_router(action_requests_router)
+from api.codex import router as codex_router
+app.include_router(codex_router)
 
 # Этот секрет должен совпадать с WORKER_SECRET в файле app/api/chat/route.ts
 WORKER_SECRET = "default_secret"

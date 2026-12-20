@@ -36,6 +36,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN playwright install chromium
 RUN playwright install-deps chromium
 
+# Official Codex app-server, authenticated separately with the owner's ChatGPT account.
+RUN npm install -g @openai/codex
+
 # Copy the backend source code
 COPY . .
 
