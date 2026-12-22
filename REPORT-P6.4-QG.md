@@ -34,6 +34,24 @@
      (информационно), `version_rule: "thresholds_only"`;
    - при нарушении порога транзакция не создаёт новую revision — текущей остаётся старая.
 
+3.1. **Явные требования пользователя и разрешения (после e2e-разбора)**:
+   - `parse_motion_constraints` читает **только** реальный `AgentTask.query` (не `reason` LLM):
+     «план 2 — приближение / отдаление / облёт / static», включая «почти статичное»;
+   - если patch подменяет явно заданный тип движения (например, просили приближение, а
+     режиссёр поставил `arc 20°` ради зелёных метрик) — отказ
+     `USER_MOTION_CONSTRAINT_VIOLATION`;
+   - если явное требование конфликтует с правилом гейта (`ADJACENT_MOTION_REPEAT`,
+     `MOTION_TOO_WEAK`, `INSUFFICIENT_MOTION`) — ошибка получает
+     `requires_user_decision=true`, `retryable=false`, `options` (изменить соседний план /
+     явно разрешить исключение) и `quality_gate_retry` больше не подменяет движение;
+   - `parse_gate_overrides` читает явное разрешение пользователя из `AgentTask.query`
+     («разрешаю исключение: два приближения подряд», «разрешаю почти статичное движение
+     ниже порога», «разрешаю два статичных плана подряд») и кодом снимает конкретное
+     правило (`allow_adjacent_repeat`, `allow_weak_motion`, `allow_many_static`,
+     `allow_low_light`); применённые исключения возвращаются в `overrides_applied`;
+   - e2e-сценарий закреплён тестами `test_explicit_motion_not_substituted_and_user_permission_lifts_gate`
+     и `test_explicit_static_conflict_and_permission`.
+
 4. **Порог яркости после рендера (QA-гейт)**:
    - `evaluate_qa_gate(report)` проверяет `integrity.ok`, `exposure.ok`,
      `mean_luma_min >= thresholds.mean_luma_min` (18.0), тёмные кадры, major/critical findings;
@@ -56,10 +74,11 @@
 
 ## Проверка
 
-- `tests/test_storyboard_quality_gates.py` — 9 тестов: слабый dolly, лимит 3 круга,
+- `tests/test_storyboard_quality_gates.py` — 11 тестов: слабый dolly, лимит 3 круга,
   соседний повтор, слабый свет, слишком много статики, static-замена после static,
   явное «спокойнее/темнее» в пределах порогов, отказ при нарушении порога,
-  тёмный/чистый QA, детерминированный nudge в LLM-цикле.
+  **явные ограничения типа движения/static и разрешение пользователя**, тёмный/чистый QA,
+  детерминированный nudge в LLM-цикле.
 - **Живой end-to-end** (беседа `2bc07eee-39fe-4b3a-9323-e9704f3548b0`):
   - проект `sbp_eb152becef97`, создание rev1 — гейт пройден (4 плана: `dolly_in 35%`,
     `arc 96°`, `dolly_out 60%`, один `static`);
@@ -80,13 +99,21 @@
   тёмный черновик больше не создаёт final-предложение, чистый — создаёт.
   Примечание: старые storyboard-тесты untracked в git (`??`), поэтому `git diff` по ним пуст;
   изменения перечислены выше и видны в текущем содержимом файлов.
-- **Полный pytest**: `423 passed, 7 failed` за **24.40 c** (без таймаута 180 c; общий вызов 27 c).
+- **Полный pytest**: `425 passed, 7 failed` за **24.15 c** (без таймаута 180 c; общий вызов 26 c).
   Все 7 падений — `test_codex_mcp.py` и `test_codex_subscription.py`; в них
-  `IntegrityError: FOREIGN KEY constraint failed` / 422 на codex-маршрутах. На чистом
-  HEAD (`4c718d2`) эти же файлы дают `24 passed`; в рабочем дереве codex-файлы уже имели
-  локальные правки до P6.4 (+414/−60 в `codex.py`, `codex_subscription.py`, codex-route,
-  `test_codex_subscription.py`) — к нашим изменениям это не относится.
-  Вывод: `p6-evidence/p64-e2e/pytest-full.txt`, `pytest-head-codex.txt`.
+  `IntegrityError: FOREIGN KEY constraint failed` / 422 на codex-маршрутах.
+  Доказательство, что это не P6.4:
+  - на чистом HEAD `4c718d2` codex-тесты дают `24 passed`;
+  - на **копии текущего дерева с удалёнными изменениями P6.4** (без `storyboard_quality.py`,
+    без таблицы `CinemaStoryboardQualityCheck`, без P6.4-интеграций в storyboard/LLM) те же
+    codex-тесты дают **те же 7 падений / 23 passed** (`pytest-copy-without-p64-codex.txt`);
+  - в рабочем дереве codex-файлы уже имели локальные правки до P6.4 (+414/−60 в
+    `codex.py`, `codex_subscription.py`, codex-route, `test_codex_subscription.py`).
+  Вывод: `p6-evidence/p64-e2e/pytest-full.txt`, `pytest-head-codex.txt`,
+  `pytest-copy-without-p64-codex.txt`.
+- **Коммиты** (codex-правки оставлены unstaged):
+  - `67e0616` `feat(storyboard): P6.1-P6.4 storyboard cycle, UX and quality gates`
+  - `233fb40` `test(storyboard): commit storyboard cycle and P6.4 quality gate tests`
 - `test_roles_yaml_keeps_canonical_permissions_after_edit` проходит после правки промпта;
   в `cinema_cinematographer.yaml` пример теперь `dolly` (3.2→2.5 u, 21.9%), `static` из
   примера убран.
