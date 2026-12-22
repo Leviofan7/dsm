@@ -32,6 +32,7 @@ import { AgentThinkingBubble, type AgentThinkingStep } from "@/components/chat/a
 import { ConversationList } from "@/components/chat/conversation-list"
 import { SourceSelector } from "@/components/chat/source-selector"
 import { ArtifactsPanel } from "@/components/chat/artifacts-panel"
+import { StoryboardWorkspace } from "@/components/chat/storyboard-workspace"
 import { ResizeHandle, useResizablePanel } from "@/components/ui/panel"
 import {
   Dialog,
@@ -138,6 +139,7 @@ export function ChatInterface() {
   // request_command_execution), — удалён вместе с legacy /improvements.
 
   const abortControllerRef = useRef<AbortController | null>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const streamingTimestampRef = useRef<number>(Date.now())
   // Прилипание автоскролла: пока пользователь внизу — ведём вьюпорт, если он
@@ -434,6 +436,18 @@ export function ChatInterface() {
   function selectConversation(id: string) {
     setActiveConvId(id)
     setConvDialogOpen(false)
+  }
+
+  /** P6.3-UX: кнопки «Изменить план»/«Исправить» подставляют запрос в поле ввода. */
+  function prefillInput(text: string) {
+    setInput(text)
+    requestAnimationFrame(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      const len = el.value.length
+      try { el.setSelectionRange(len, len) } catch { /* noop */ }
+    })
   }
 
   // ========== Message CRUD ==========
@@ -914,6 +928,12 @@ export function ChatInterface() {
                     />
                   </div>
                 ))}
+                <StoryboardWorkspace
+                  conversationId={activeConvId}
+                  refreshKey={messages.length}
+                  onPrefillInput={prefillInput}
+                  onRefreshMessages={activeConvId ? () => fetchMessages(activeConvId) : undefined}
+                />
                 {(isAgentWorking || agentSteps.length > 0) && (
                   <AgentThinkingBubble steps={agentSteps} isWorking={isAgentWorking} />
                 )}
@@ -939,6 +959,7 @@ export function ChatInterface() {
               <div className="mx-auto max-w-3xl">
                 <div className="flex items-end gap-2 rounded-2xl border border-border bg-card p-2 focus-within:border-primary/50">
                   <Textarea
+                    ref={inputRef}
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={(e) => {

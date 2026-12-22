@@ -15,9 +15,13 @@ export async function GET(
 ) {
   const { id } = await params
   try {
+    const headers = sessionHeaders(req)
+    // P6.3-UX: без Range/206 видео в <video> не умеет перематываться.
+    const range = req.headers.get("range")
+    if (range) headers["range"] = range
     const res = await fetch(`${backendUrl()}/artifacts/${id}/content`, {
       method: "GET",
-      headers: sessionHeaders(req),
+      headers,
       redirect: "manual",
       cache: "no-store",
     })
@@ -40,12 +44,20 @@ export async function GET(
       return NextResponse.json({ error: detail }, { status: res.status })
     }
 
-    const headers = new Headers()
-    for (const name of ["content-type", "content-disposition", "content-length", "etag"]) {
+    const outHeaders = new Headers()
+    for (const name of [
+      "content-type",
+      "content-disposition",
+      "content-length",
+      "content-range",
+      "accept-ranges",
+      "etag",
+      "last-modified",
+    ]) {
       const value = res.headers.get(name)
-      if (value) headers.set(name, value)
+      if (value) outHeaders.set(name, value)
     }
-    return new NextResponse(res.body, { status: 200, headers })
+    return new NextResponse(res.body, { status: res.status, headers: outHeaders })
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 })
   }

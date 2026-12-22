@@ -139,5 +139,114 @@
         "deepseek-harness"
       ]
     }
+  },
+  "cinema_director": {
+    "light": {
+      "models": [
+        "deepseek-chat",
+        "gemma4-26b"
+      ],
+      "extra_mcps": [
+        "cinema-mcp"
+      ]
+    },
+    "heavy": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-mcp"
+      ]
+    }
+  },
+  "cinema_creative_director": {
+    "light": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    },
+    "heavy": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    }
+  },
+  "cinema_writer": {
+    "light": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    },
+    "heavy": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    }
+  },
+  "cinema_cinematographer": {
+    "light": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    },
+    "heavy": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    }
+  },
+  "cinema_art_director": {
+    "light": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    },
+    "heavy": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    }
+  },
+  "cinema_editor_sound": {
+    "light": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    },
+    "heavy": {
+      "models": [
+        "deepseek-chat"
+      ],
+      "extra_mcps": [
+        "cinema-storyboard"
+      ]
+    }
   }
 }

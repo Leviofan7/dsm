@@ -49,7 +49,8 @@ from services.role_permissions import CALLER_ROLE_META_KEY
 # Служебный канал `_meta`: роль (intent-тулы) и id прогона (artifacts-тулы).
 # Имена artifacts-тулов берём из сервиса, чтобы список не расползался копиями.
 from services.mcp_meta import CALLER_TASK_META_KEY
-from services.artifacts import ARTIFACT_TOOLS
+from services.artifacts import ARTIFACT_TOOLS, CINEMA_ARTIFACT_TOOLS, STORYBOARD_ARTIFACT_TOOLS
+from services.storyboard import STORYBOARD_TOOLS as STORYBOARD_META_TOOLS
 # MCP-сервер `codex`: тулам нужен id прогона, чтобы сохранить ответ артефактом.
 from services.codex_subscription import CODEX_TOOLS
 # Здоровье провайдеров: классификация сбоя и кулдаун вместо вечного «available = False».
@@ -348,6 +349,12 @@ ROLE_DEFAULTS: dict[str, str] = {
     "web_researcher": "light",
     "news_extractor": "light",
     "tester": "light",
+    "cinema_director": "light",
+    "cinema_creative_director": "light",
+    "cinema_writer": "light",
+    "cinema_cinematographer": "light",
+    "cinema_art_director": "light",
+    "cinema_editor_sound": "light",
     "code_architect": "heavy",
     "supervisor_14b": "heavy",
     "meta_analyst": "heavy",
@@ -501,7 +508,13 @@ def resolve_agent_model(
     return model, conf
 
 
-def build_delegate_tool(provider_type: str) -> list[dict]:
+def build_delegate_tool(
+    provider_type: str,
+    *,
+    allowed_ids: list[str] | None = None,
+    require_project: bool = False,
+    creative_team: bool = False,
+) -> list[dict]:
     """
     Схема `delegate_task` с РЕАЛЬНЫМ списком агентов.
 
@@ -510,38 +523,61 @@ def build_delegate_tool(provider_type: str) -> list[dict]:
     второй канал той же проблемы, что и пустой промпт швейцара: инструмент есть, знаний
     о нём нет. Ростер берётся из `roles/*.yaml` (services/identity.py), поэтому список
     не расползается с реальностью.
-    """
-    from services.identity import agent_roster
 
-    roster = agent_roster()
-    ids = [r["id"] for r in roster]
-    agents_text = "; ".join(
-        f"{r['id']} — {r['description'] or r['name']}" for r in roster
-    ) or "(список агентов недоступен)"
-    description = f"Передать задачу специализированному агенту. Доступные агенты: {agents_text}"
+    P6.1: для творческого режиссёра allowed_ids — только его `delegate_to`
+    (cinema_writer/cinematographer/art_director/editor_sound), плюс обязательный
+    project_id. Специалисты и остальные роли этот инструмент не получают.
+    """
+    if allowed_ids is not None:
+        ids = [str(x) for x in allowed_ids]
+        agents_text = ", ".join(ids) or "(нет доступных специалистов)"
+        description = (
+            "Передать задачу специалисту творческой команды Cinema. "
+            f"Доступные специалисты: {agents_text}. "
+            "Бюджет: один базовый ответ каждого специалиста + не более двух "
+            "дополнительных обращений на цикл. Передавай только бриф/нужный контекст, "
+            "не полную историю чата."
+        )
+    else:
+        from services.identity import agent_roster
+
+        roster = agent_roster()
+        ids = [r["id"] for r in roster]
+        agents_text = "; ".join(
+            f"{r['id']} — {r['description'] or r['name']}" for r in roster
+        ) or "(список агентов недоступен)"
+        description = f"Передать задачу специализированному агенту. Доступные агенты: {agents_text}"
 
     target: dict[str, Any] = {
         "type": "string",
-        "description": "id агента, которому передаётся задача",
+        "description": "id агента/специалиста, которому передаётся задача",
     }
     if ids:
         target["enum"] = ids
 
+    properties: dict[str, Any] = {
+        "target_agent": target,
+        "complexity": {
+            "type": "string",
+            "enum": ["light", "heavy"],
+            "description": "light — быстрые задачи; heavy — сложные многошаговые",
+        },
+        "structured_prompt": {
+            "type": "string",
+            "description": "Полное ТЗ для агента: что сделать, где, какой результат нужен",
+        },
+    }
+    required = ["target_agent", "complexity", "structured_prompt"]
+    if creative_team or require_project:
+        properties["project_id"] = {
+            "type": "string",
+            "description": "project_id текущей раскадровки (sbp_...), к которой относится вклад специалиста",
+        }
+        required.append("project_id")
     params: dict[str, Any] = {
         "type": "object",
-        "properties": {
-            "target_agent": target,
-            "complexity": {
-                "type": "string",
-                "enum": ["light", "heavy"],
-                "description": "light — быстрые задачи; heavy — сложные многошаговые",
-            },
-            "structured_prompt": {
-                "type": "string",
-                "description": "Полное ТЗ для агента: что сделать, где, какой результат нужен",
-            },
-        },
-        "required": ["target_agent", "complexity", "structured_prompt"],
+        "properties": properties,
+        "required": required,
     }
     if provider_type == "anthropic":
         return [{"name": "delegate_task", "description": description, "input_schema": params}]
@@ -1270,6 +1306,33 @@ class LLMManager:
             # Фаза B: intent-тулы фильтруются по intent_access/can_create_intent роли
             tools = self._filter_intent_tools(tools, model, task_type)
 
+        # P6.1: ограниченное делегирование творческого режиссёра специалистам.
+        # Инструмент встроенный (как у Doorman в BaseAgent), но в стандартном цикле
+        # обрабатывается ниже; список целей — только delegate_to из YAML роли.
+        creative_delegate_targets: list[str] = []
+        if (
+            role_cfg
+            and isinstance(role_cfg.get("delegate_to"), list)
+            and "delegate_task" in (role_cfg.get("tools") or [])
+            and model.supports_tools
+            and self.mcp.is_started
+            and task_type == "cinema_creative_director"
+        ):
+            from services.storyboard import SPECIALIST_ROLES as _SB_SPECIALISTS
+
+            creative_delegate_targets = [
+                str(x) for x in role_cfg.get("delegate_to") or [] if str(x) in _SB_SPECIALISTS
+            ]
+            if creative_delegate_targets:
+                tools = list(tools or []) + build_delegate_tool(
+                    model.provider_type,
+                    allowed_ids=creative_delegate_targets,
+                    require_project=True,
+                    creative_team=True,
+                )
+                if allowed_tool_names is not None:
+                    allowed_tool_names.add("delegate_task")
+
         if role_cfg and "system_instruction" in role_cfg:
             system_prompt = role_cfg["system_instruction"]
         else:
@@ -1289,7 +1352,12 @@ class LLMManager:
                 for t in (tools or [])
             ]
             system_prompt = (
-                identity_block(include_agents=("delegate_task" in tool_names_for_identity))
+                identity_block(
+                    include_agents=(
+                        "delegate_task" in tool_names_for_identity
+                        and not creative_delegate_targets
+                    )
+                )
                 + "\n\n" + system_prompt
             )
             system_prompt += (
@@ -1810,6 +1878,7 @@ class LLMManager:
             yield sse_step("generating", f"{task_type}: ожидание ответа от {model.name} (генерация может занять до минуты)...")
             resp = None
             ollama_streamed_content = ""  # Track content streamed live for Ollama
+            _round_t0 = time.perf_counter()
             if model.provider_type == "ollama":
                 try:
                     async for chunk_type, chunk_data in self._chat_ollama_stream(model, messages, tools):
@@ -1827,6 +1896,14 @@ class LLMManager:
             if not resp:
                 final_text = "Ошибка: модель не ответила"
                 break
+            self._record_creative_usage(
+                task_id=task_id,
+                role=task_type,
+                model=model,
+                response=resp,
+                duration_ms=int((time.perf_counter() - _round_t0) * 1000),
+                mode=complexity,
+            )
                 
             tool_calls = self._extract_tool_calls(model, resp)
             
@@ -1932,6 +2009,54 @@ class LLMManager:
                 tool_args = tc.get("arguments", {})
                 t_id = tc.get("id", tool_name)
 
+                # P6.1: ограниченное делегирование творческого режиссёра специалистам.
+                if tool_name == "delegate_task" and creative_delegate_targets:
+                    call_args = tool_args if isinstance(tool_args, dict) else {}
+                    target = str(call_args.get("target_agent") or "")
+                    sb_project_id = call_args.get("project_id")
+                    sb_prompt = str(call_args.get("structured_prompt") or "")
+                    sb_complexity = str(call_args.get("complexity") or "light")
+                    yield sse_step(
+                        "tool_delegate_task",
+                        f"Вызов: delegate_task(target_agent={target!r}, project_id={sb_project_id!r})",
+                    )
+                    executed_tool_names.append("delegate_task")
+                    if target not in set(creative_delegate_targets) or target == task_type:
+                        res_text = json.dumps(
+                            {
+                                "ok": False,
+                                "error": {
+                                    "code": "DELEGATION_TARGET_FORBIDDEN",
+                                    "message": (
+                                        f"Цель {target!r} не входит в разрешённый список творческой команды: "
+                                        f"{creative_delegate_targets}"
+                                    ),
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                    else:
+                        result = await self._run_creative_specialist(
+                            task_id=task_id,
+                            coordinator_role=task_type,
+                            project_id=str(sb_project_id) if sb_project_id else None,
+                            target_role=target,
+                            structured_prompt=sb_prompt,
+                            complexity=sb_complexity,
+                            allowed_servers=allowed_servers,
+                        )
+                        evs = result.pop("_events", []) or []
+                        for ev in evs:
+                            yield 'data: ' + json.dumps(ev, ensure_ascii=False, default=str) + '\n\n'
+                        res_text = json.dumps(result, ensure_ascii=False, default=str)
+                        result_error_sig = self._tool_result_error_signature(res_text)
+                        if result_error_sig:
+                            result_error_signatures.append(result_error_sig)
+                    messages.append(self._build_tool_result_msg(model, t_id, tool_name, res_text))
+                    res_preview = res_text[:200].replace('\n', ' ') + ('...' if len(res_text) > 200 else '')
+                    yield sse_step("tool_result_delegate_task", f"Результат delegate_task: {res_preview}")
+                    continue
+
                 if tool_name in PRIVILEGED_TOOLS and tool_name not in gate_tools:
                     denial = self._write_denial(task_type, tool_name)
                     detail = f": {denial}" if denial else " — привилегированный инструмент"
@@ -1986,6 +2111,10 @@ class LLMManager:
                     
                     error_hashes.clear() # Reset on success
                     messages.append(self._build_tool_result_msg(model, t_id, tool_name, res))
+                    quality_nudge = self._quality_gate_retry_nudge(res)
+                    if quality_nudge:
+                        messages.append({"role": "user", "content": quality_nudge})
+                        yield sse_step("quality_gate_retry", quality_nudge.splitlines()[0][:240])
                     
                     # Truncate response for UI rendering
                     res_preview = res[:200].replace('\n', ' ') + ('...' if len(res) > 200 else '')
@@ -2437,10 +2566,18 @@ class LLMManager:
         if tool_name.startswith("intent_"):
             return {CALLER_ROLE_META_KEY: (role or "").strip()}
 
-        if tool_name in ARTIFACT_TOOLS:
+        if tool_name in ARTIFACT_TOOLS or tool_name in CINEMA_ARTIFACT_TOOLS:
             meta = {CALLER_ROLE_META_KEY: (role or "").strip()}
             # Прогона нет (Telegram-путь) — тул откажет сам: артефакт без владельца
             # нельзя ни показать, ни прибрать вместе с задачей.
+            if task_id:
+                meta[CALLER_TASK_META_KEY] = str(task_id)
+            return meta
+
+        if tool_name in STORYBOARD_ARTIFACT_TOOLS or tool_name in STORYBOARD_META_TOOLS:
+            # P6.1: storyboard-тулам нужны роль вызывающего (права координатора) и task_id
+            # (проект/артефакт/проверка пользовательского одобрения в тексте задачи).
+            meta = {CALLER_ROLE_META_KEY: (role or "").strip()}
             if task_id:
                 meta[CALLER_TASK_META_KEY] = str(task_id)
             return meta
@@ -2468,6 +2605,506 @@ class LLMManager:
         if meta:
             return await self.mcp.call_tool(tool_name, tool_args, meta=meta)
         return await self.mcp.call_tool(tool_name, tool_args)
+
+    # ── P6.1: ограниченная оркестрация творческой команды ───────────
+
+    @staticmethod
+    def _ops_usage(model: "ModelEntry", response: Any) -> tuple[int | None, int | None]:
+        """Фактические токены из ответа провайдера (None, если провайдер их не вернул)."""
+        if not isinstance(response, dict):
+            return None, None
+        try:
+            if model.provider_type == "ollama":
+                pi = response.get("prompt_eval_count")
+                po = response.get("eval_count")
+            else:
+                usage = response.get("usage") or {}
+                if not isinstance(usage, dict):
+                    usage = {}
+                if model.provider_type == "anthropic":
+                    pi = usage.get("input_tokens")
+                    po = usage.get("output_tokens")
+                else:
+                    pi = usage.get("prompt_tokens")
+                    po = usage.get("completion_tokens")
+            return (
+                int(pi) if pi is not None else None,
+                int(po) if po is not None else None,
+            )
+        except (TypeError, ValueError):
+            return None, None
+
+    @staticmethod
+    def _parse_json_text(text: str) -> Any | None:
+        """Достать JSON-объект из ответа специалиста (допускает ```json-обёртку/текст вокруг)."""
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        candidates: list[str] = [raw]
+        fenced = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+        fenced = re.sub(r"\s*```$", "", fenced, flags=re.I).strip()
+        if fenced != raw:
+            candidates.append(fenced)
+        # первый сбалансированный объект { ... } с учётом строк
+        start = raw.find("{")
+        if start != -1:
+            depth = 0
+            in_str = False
+            esc = False
+            for i in range(start, len(raw)):
+                ch = raw[i]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        candidates.append(raw[start:i + 1])
+                        break
+        for cand in candidates:
+            try:
+                parsed = json.loads(cand)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def _record_creative_usage(
+        self,
+        *,
+        task_id: str | None,
+        role: str,
+        model: "ModelEntry",
+        response: Any,
+        duration_ms: int,
+        mode: str | None = None,
+    ) -> None:
+        """Фактический LLM-вызов творческой роли координатора (best-effort, не роняет прогон)."""
+        if not task_id:
+            return
+        try:
+            from services.storyboard import CREATIVE_ROLES, record_model_usage
+
+            if role not in CREATIVE_ROLES:
+                return
+            ti, to = self._ops_usage(model, response)
+            record_model_usage(
+                task_id=task_id,
+                role=role,
+                model=model.name,
+                mode=mode,
+                call_kind="coordinator_round",
+                duration_ms=int(duration_ms),
+                tokens_in=ti,
+                tokens_out=to,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"record_model_usage({role}) skipped: {exc}")
+
+    async def _run_creative_specialist(
+        self,
+        *,
+        task_id: str | None,
+        coordinator_role: str,
+        project_id: str | None,
+        target_role: str,
+        structured_prompt: str,
+        complexity: str = "light",
+        allowed_servers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Ограниченный вызов одного специалиста творческой команды (P6.1).
+
+        Возвращает JSON-совместимый dict для tool_result координатора + список
+        SSE-событий в `_events` (их извлечёт и отдаст execute_stream).
+        Бюджет/проект проверяет сервис storyboard (единый источник истины).
+        """
+        from services import storyboard as sb
+
+        events: list[dict[str, Any]] = []
+        started = time.perf_counter()
+
+        def fail(code: str, message: str, *, details: Any = None, status: str = "failed") -> dict[str, Any]:
+            events.append({
+                "type": "step",
+                "step": "subtask_failed",
+                "message": f"[{target_role}] {message}",
+                "role": target_role,
+            })
+            return {
+                "ok": False,
+                "role": target_role,
+                "error": {"code": code, "message": message, "details": details},
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "tokens_in": None,
+                "tokens_out": None,
+                "cost_usd": None,
+                "_events": events,
+            }
+
+        if target_role not in sb.SPECIALIST_ROLES:
+            return fail("DELEGATION_TARGET_FORBIDDEN", f"Роль {target_role} не является специалистом творческой команды", status="denied")
+        if not task_id:
+            return fail("TASK_ID_REQUIRED", "Нет task_id прогона для учёта вызова специалиста")
+        if not project_id:
+            return fail("PROJECT_ID_REQUIRED", "delegate_task для творческой команды требует project_id проекта раскадровки")
+
+        try:
+            auth = sb.authorize_team_call(
+                task_id=task_id,
+                project_id=project_id,
+                coordinator_role=coordinator_role,
+                target_role=target_role,
+                prompt=structured_prompt,
+            )
+        except sb.StoryboardError as exc:
+            return fail(exc.code, exc.message, details=exc.details, status="denied")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("authorize_team_call failed")
+            return fail("TEAM_AUTHORIZE_FAILED", f"{type(exc).__name__}: {exc}")
+
+        contribution_id = auth["contribution_id"]
+        call_kind = auth.get("call_kind", "base")
+        subtask_id: str | None = None
+
+        # Существующий учёт подзадач DSM: строка на каждого привлечённого специалиста
+        if task_id:
+            db = SessionLocal()
+            try:
+                order = db.query(AgentSubtask).filter(AgentSubtask.task_id == task_id).count()
+                st_row = AgentSubtask(
+                    task_id=task_id,
+                    target_role=target_role,
+                    topic=f"{target_role} ({call_kind})",
+                    prompt_instruction=(structured_prompt or "")[:8000],
+                    execution_order=order,
+                    status="running",
+                )
+                db.add(st_row)
+                db.commit()
+                db.refresh(st_row)
+                subtask_id = st_row.id
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"Не удалось создать AgentSubtask для {target_role}: {exc}")
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            finally:
+                db.close()
+
+        events.append({
+            "type": "step",
+            "step": f"subtask_started_{target_role}",
+            "message": f"Специалист {target_role} ({call_kind}, режим {complexity}) получил задачу",
+            "role": target_role,
+            "call_kind": call_kind,
+            "contribution_id": contribution_id,
+        })
+
+        def finish(
+            *,
+            status: str,
+            content_text: str | None = None,
+            content_json: Any = None,
+            model_name: str | None = None,
+            mode: str | None = None,
+            duration_ms: int | None = None,
+            tokens_in: int | None = None,
+            tokens_out: int | None = None,
+            error: str | None = None,
+            events_extra: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            if events_extra:
+                events.extend(events_extra)
+            fin: dict[str, Any] | None = None
+            try:
+                fin = sb.finish_team_call(
+                    contribution_id,
+                    status=status,
+                    content_text=content_text,
+                    content_json=content_json,
+                    model=model_name,
+                    mode=mode,
+                    duration_ms=duration_ms,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=None,
+                    error=error,
+                    subtask_id=subtask_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"finish_team_call failed: {exc}")
+            project_cancelled = bool(fin and fin.get("project_cancelled"))
+            effective_status = "cancelled" if project_cancelled and status == "completed" else status
+            if task_id:
+                db2 = SessionLocal()
+                try:
+                    if subtask_id:
+                        st2 = db2.query(AgentSubtask).filter(AgentSubtask.id == subtask_id).first()
+                        if st2:
+                            st2.status = "completed" if effective_status == "completed" else "failed"
+                            st2.result_output = (content_text or error or "")[:12000]
+                    trace = ExecutionTrace(
+                        session_id=task_id,
+                        task_id=task_id,
+                        task_type_classified=coordinator_role,
+                        task_type_final=target_role,
+                        model_used=model_name or "unknown",
+                        model_selected=model_name or "unknown",
+                        planner_enabled=False,
+                        tools_available=0,
+                        tools_called=0,
+                        tools_called_names="[]",
+                        stage_durations=json.dumps({"specialist": duration_ms or 0}),
+                        duration_ms=int(duration_ms or 0),
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        actions_log="[]",
+                        final_status="success" if effective_status == "completed" else effective_status,
+                        errors=error,
+                    )
+                    db2.add(trace)
+                    db2.commit()
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(f"Не удалось записать trace специалиста {target_role}: {exc}")
+                    try:
+                        db2.rollback()
+                    except Exception:
+                        pass
+                finally:
+                    db2.close()
+            try:
+                sb.record_model_usage(
+                    task_id=task_id,
+                    project_id=project_id,
+                    role=target_role,
+                    model=model_name,
+                    mode=mode,
+                    call_kind="specialist_call",
+                    duration_ms=duration_ms,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"record_model_usage (specialist) failed: {exc}")
+            return {
+                "ok": effective_status == "completed",
+                "role": target_role,
+                "model": model_name,
+                "mode": mode,
+                "call_kind": call_kind,
+                "contribution_id": contribution_id,
+                "duration_ms": duration_ms,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "cost_usd": None,
+                "error": {"code": "SPECIALIST_" + effective_status.upper(), "message": error} if error else None,
+                "project_cancelled": project_cancelled,
+                "_events": events,
+            }
+
+        # Роль/модель/серверы специалиста
+        role_cfg = None
+        role_path = _BACKEND_DIR / "roles" / f"{target_role}.yaml"
+        if role_path.exists():
+            try:
+                role_cfg = yaml.safe_load(role_path.read_text(encoding="utf-8")) or {}
+            except Exception as exc:  # noqa: BLE001
+                return finish(status="failed", error=f"Не удалось загрузить роль {target_role}: {exc}")
+        if not role_cfg:
+            return finish(status="failed", error=f"Роль {target_role} не найдена")
+        if "delegate_task" in (role_cfg.get("tools") or []) or role_cfg.get("delegate_to"):
+            return finish(status="failed", error=f"Специалист {target_role} не имеет права делегировать")
+
+        st_model, st_conf, st_servers, st_mode, st_reason = self._resolve_role_target(
+            target_role,
+            structured_prompt,
+            complexity=complexity or "light",
+            base_servers=allowed_servers,
+        )
+        if not st_model:
+            return finish(status="failed", error=f"Нет доступной модели для специалиста {target_role}")
+        st_has_tools = bool(st_model.supports_tools and self.mcp.is_started)
+        st_tools = None
+        st_allowed_names: set[str] = set()
+        if st_has_tools:
+            try:
+                st_gate = allowed_privileged_tools(target_role)
+                all_tools = (
+                    self.mcp.get_tools_for_anthropic(st_servers, allow_privileged=st_gate)
+                    if st_model.provider_type == "anthropic"
+                    else self.mcp.get_tools_for_llm(st_servers, allow_privileged=st_gate)
+                )
+                name_of = (lambda t: t["name"]) if st_model.provider_type == "anthropic" else (lambda t: t["function"]["name"])
+                declared = set(role_cfg.get("tools") or [])
+                st_allowed_names = declared - (PRIVILEGED_TOOLS - st_gate)
+                st_tools = [t for t in all_tools if name_of(t) in st_allowed_names]
+                st_tools = self._filter_intent_tools(st_tools or [], st_model, target_role)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"Не удалось собрать инструменты специалиста {target_role}: {exc}")
+                st_tools = None
+
+        # Контракт специалиста: только его роль + capabilities + переданный бриф/контекст.
+        try:
+            caps_text = json.dumps(sb.capabilities(), ensure_ascii=False)
+        except Exception:
+            caps_text = "{}"
+        specialist_system = (
+            (role_cfg.get("system_instruction") or "")
+            + "\n\nТы работаешь как специалист творческой команды Cinema в P6.1. "
+            "Не вызывай других агентов, не запускай рендер, не выдумывай параметры вне capabilities. "
+            "Верни компактный JSON и краткое пояснение в notes (ориентир до 800 слов)."
+        )
+        exec_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": specialist_system},
+            {
+                "role": "user",
+                "content": (
+                    "=== CAPABILITIES (machine-readable, единственный источник истины) ===\n"
+                    + caps_text
+                    + "\n\n=== ЗАДАЧА ОТ ТВОРЧЕСКОГО РЕЖИССЁРА ===\n"
+                    + (structured_prompt or "")
+                ),
+            },
+        ]
+        deadline = time.perf_counter() + float(os.getenv("CINEMA_TEAM_SPECIALIST_TIMEOUT", "150"))
+        tokens_in_total = 0
+        tokens_out_total = 0
+        tokens_known = False
+        tools_called_names: list[str] = []
+        final_text = ""
+        failure_reason = ""
+        max_rounds = 4
+        for _round in range(max_rounds):
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                failure_reason = "timeout"
+                break
+            try:
+                resp = await asyncio.wait_for(self._chat(st_model, exec_messages, tools=st_tools), timeout=remaining)
+            except asyncio.TimeoutError:
+                failure_reason = "timeout"
+                break
+            except Exception as exc:  # noqa: BLE001
+                failure_reason = f"{type(exc).__name__}: {exc}"
+                break
+            if not resp:
+                failure_reason = "model_no_response"
+                break
+            ti, to = self._ops_usage(st_model, resp)
+            if ti is not None or to is not None:
+                tokens_known = True
+                tokens_in_total += int(ti or 0)
+                tokens_out_total += int(to or 0)
+            tool_calls = self._extract_tool_calls(st_model, resp) or []
+            if not tool_calls:
+                final_text = (self._extract_text(st_model, resp) or "").strip()
+                if not final_text or self._detect_stub(final_text) or self._detect_trivial(final_text):
+                    failure_reason = "stub_or_empty"
+                    break
+                break
+            exec_messages.append(self._build_assistant_msg(st_model, resp))
+            for tc in tool_calls:
+                tn = tc.get("name")
+                ta = tc.get("arguments", {}) or {}
+                if not tn:
+                    continue
+                tools_called_names.append(tn)
+                events.append({
+                    "type": "step",
+                    "step": f"tool_{tn}",
+                    "message": f"[{target_role}] Вызов: {tn}({json.dumps(ta, ensure_ascii=False)[:240]})",
+                    "role": target_role,
+                })
+                if tn in PRIVILEGED_TOOLS or tn == "delegate_task" or (st_allowed_names and tn not in st_allowed_names):
+                    res = f"ЗАБЛОКИРОВАНО: инструмент {tn} не разрешён роли {target_role} в творческой команде"
+                else:
+                    try:
+                        res = await self._call_tool(tn, ta, target_role, task_id)
+                    except Exception as exc:  # noqa: BLE001
+                        res = f"Ошибка: {exc}"
+                exec_messages.append(self._build_tool_result_msg(st_model, tc.get("id", tn), tn, str(res)))
+                events.append({
+                    "type": "step",
+                    "step": f"tool_result_{tn}",
+                    "message": f"[{target_role}] Результат {tn}: {str(res)[:240].replace(chr(10), ' ')}",
+                    "role": target_role,
+                })
+        else:
+            failure_reason = "round_limit"
+
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        t_in = tokens_in_total if tokens_known else None
+        t_out = tokens_out_total if tokens_known else None
+        if failure_reason:
+            status = "timeout" if failure_reason == "timeout" else "failed"
+            res = finish(
+                status=status,
+                model_name=st_model.name,
+                mode=st_mode,
+                duration_ms=duration_ms,
+                tokens_in=t_in,
+                tokens_out=t_out,
+                error=failure_reason,
+            )
+            return res
+
+        parsed = self._parse_json_text(final_text)
+        if parsed is None:
+            parsed_obj = {"raw_text": final_text[:12000]}
+        else:
+            parsed_obj = parsed
+        res = finish(
+            status="completed",
+            content_text=final_text,
+            content_json=parsed,
+            model_name=st_model.name,
+            mode=st_mode,
+            duration_ms=duration_ms,
+            tokens_in=t_in,
+            tokens_out=t_out,
+        )
+        if res.get("project_cancelled"):
+            res["ok"] = False
+            res["error"] = {
+                "code": "PROJECT_CANCELLED",
+                "message": "Проект отменён во время работы специалиста; результат не пойдёт в производство",
+            }
+        res.update({
+            "model": st_model.name,
+            "mode": st_mode,
+            "duration_ms": duration_ms,
+            "tokens_in": t_in,
+            "tokens_out": t_out,
+            "cost_usd": None,
+            "result": parsed_obj,
+            "raw_text": final_text[:12000],
+        })
+        res.pop("_events", None)
+        events.append({
+            "type": "step",
+            "step": f"subtask_completed_{target_role}",
+            "message": (
+                f"Специалист {target_role} завершил вклад: модель {st_model.name}, "
+                f"{duration_ms} мс, токены {t_in}/{t_out}"
+            ),
+            "role": target_role,
+            "duration_ms": duration_ms,
+            "tokens_in": t_in,
+            "tokens_out": t_out,
+        })
+        res["_events"] = events
+        return res
 
     def _write_denial(self, role: str, tool_name: str) -> str | None:
         """
@@ -2521,6 +3158,84 @@ class LLMManager:
         except Exception:
             payload = str(tool_args)
         return f"{tool_name}:{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
+
+    @classmethod
+    def _quality_gate_retry_nudge(cls, result: str) -> str | None:
+        """Если инструмент вернул отказ жёсткого гейта качества — вернуть системную
+        инструкцию на автоматическую переделку (или на честную остановку, если круги исчерпаны).
+
+        Это код, а не надежда на текст промпта: режиссёр получает структурированную
+        ошибку и обязан переделать план в пределах MAX_REWORK_ROUNDS.
+        """
+        text = (result or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(parsed, dict) or parsed.get("ok") is not False:
+            return None
+        err = parsed.get("error") or {}
+        if not isinstance(err, dict):
+            return None
+        details = err.get("details") or {}
+        if not isinstance(details, dict):
+            return None
+        code = str(err.get("code") or "")
+        if not details.get("quality_gate_failed") and code not in {
+            "MOTION_TOO_WEAK", "ADJACENT_MOTION_REPEAT", "INSUFFICIENT_MOTION",
+            "LIGHTING_TOO_DARK", "USER_MOTION_CONSTRAINT_VIOLATION",
+            "VERSION_REGRESSION", "QUALITY_GATE_FAILED",
+            "QA_GATE_BLOCKED", "REWORK_EXHAUSTED",
+        }:
+            return None
+        rework = details.get("rework") or {}
+        round_no = rework.get("round") or details.get("rework_round") or 1
+        max_rounds = rework.get("max_rounds") or details.get("max_rework_rounds") or 3
+        errors = details.get("errors") or []
+        lines = []
+        for item in errors[:6]:
+            if isinstance(item, dict):
+                lines.append(f"- {item.get('code') or 'ERROR'}: {item.get('message') or ''}".strip())
+        problems = "\n".join(lines) or f"- {err.get('message') or code}"
+        if details.get("requires_user_decision") or rework.get("requires_user_decision") or code == "USER_MOTION_CONSTRAINT_VIOLATION":
+            options = []
+            for item in errors:
+                if isinstance(item, dict):
+                    for opt in item.get("options") or []:
+                        if opt not in options:
+                            options.append(opt)
+            opts = "\n".join(f"- {opt}" for opt in options[:5])
+            if code == "USER_MOTION_CONSTRAINT_VIOLATION":
+                return (
+                    "[System: Пользователь явно задал тип движения/static, а вызов меняет его. "
+                    "НЕ подменяй движение ради гейта. Верни запрошенное движение; если оно "
+                    "конфликтует с правилом — объясни конфликт и предложи пользователю "
+                    "изменить соседний план или явно разрешить исключение.]\n"
+                    f"{problems}" + (f"\nВарианты:\n{opts}" if opts else "")
+                )
+            return (
+                "[System: Гейт качества конфликтует с явным требованием пользователя. "
+                "НЕ меняй тип движения/static и не подменяй его другим. Объясни пользователю "
+                "конфликт и предложи варианты: изменить соседний план или явно разрешить исключение. "
+                "Не публикуй план и не запускай рендер без решения пользователя.]\n"
+                f"{problems}" + (f"\nВарианты:\n{opts}" if opts else "")
+            )
+        retryable = bool(rework.get("retryable", details.get("retryable", False)))
+        if retryable:
+            left = max(0, int(max_rounds) - int(round_no))
+            return (
+                f"[System: ГЕЙТ КАЧЕСТВА ОТКЛОНИЛ РАСКАДРОВКУ (круг {round_no}/{max_rounds}). "
+                "Это автоматический возврат на переделку. Не повторяй тот же вызов и не отчитывайся "
+                "об успехе. Исправь именно эти ошибки и снова вызови инструмент; "
+                f"осталось кругов: {left}.]\n{problems}"
+            )
+        return (
+            f"[System: ГЕЙТ КАЧЕСТВА: круги автоматической переделки исчерпаны ({round_no}/{max_rounds}). "
+            "Прекрати попытки исправить автоматически, не публикуй план и не запускай рендер. "
+            f"Честно покажи пользователю ошибки и предложи изменить заказ вручную.]\n{problems}"
+        )
 
     @classmethod
     def _tool_result_error_signature(cls, result: str) -> str | None:

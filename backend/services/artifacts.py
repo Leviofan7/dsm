@@ -36,6 +36,15 @@ KINDS = ("plan", "file", "image", "text", "report", "link", "error_dump")
 #: Имена MCP-инструментов этого сервиса — единый источник для оркестратора и сервера.
 ARTIFACT_TOOLS = ("publish_artifact", "list_run_artifacts")
 
+#: P5: мост Cinema MCP публикует кадры/видео в артефакты прогона и нуждается в task_id.
+CINEMA_ARTIFACT_TOOLS = ("cinema_publish_preview",)
+
+#: P6.1: публикация плана раскадровки в артефакты текущей задачи DSM.
+STORYBOARD_ARTIFACT_TOOLS = (
+    "cinema_storyboard_publish_plan",
+    "cinema_storyboard_publish_preview",
+)
+
 #: Потолок размера файла, который агент может опубликовать (защита от «приложил образ диска»).
 MAX_AGENT_FILE_BYTES = 20 * 1024 * 1024
 

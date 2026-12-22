@@ -189,6 +189,13 @@ def ensure_artifacts_tables() -> None:
     models.RunJournal.__table__.create(bind=engine, checkfirst=True)
 
 
+def ensure_storyboard_tables() -> None:
+    """P6.1: таблицы творческих раскадровок/версий/согласований/вклада/usage."""
+    from services import storyboard as storyboard_service
+
+    storyboard_service.ensure_tables()
+
+
 def ensure_scenario_proposal_reason() -> None:
     """
     Добавляет `scenario_definitions.proposal_reason`, если колонки ещё нет.
@@ -236,6 +243,8 @@ async def lifespan(app: FastAPI):
     ensure_web_sessions_table()
     # Артефакты и журнал прогонов: история работы системы (решение 02.10)
     ensure_artifacts_tables()
+    # P6.1: раскадровки, версии, согласования, вклад команды и usage
+    ensure_storyboard_tables()
     # Причина предложения сценария — вход для мета-анализа (шаг 3 приоритетов)
     ensure_scenario_proposal_reason()
     await llm_manager.initialize()
@@ -355,6 +364,8 @@ from api.action_requests import router as action_requests_router
 app.include_router(action_requests_router)
 from api.codex import router as codex_router
 app.include_router(codex_router)
+from api.storyboard_ux import router as storyboard_ux_router
+app.include_router(storyboard_ux_router)
 
 # Этот секрет должен совпадать с WORKER_SECRET в файле app/api/chat/route.ts
 WORKER_SECRET = "default_secret"
@@ -378,6 +389,46 @@ async def safe_agent_stream(query: str, accounts: list, history: list, allow_bro
     except Exception as e:
         error_event = json.dumps({"type": "error", "message": f"Внутренняя ошибка стриминга: {str(e)}"})
         yield f"data: {error_event}\n\n"
+
+def _cookie_user_id(request: Request) -> int | None:
+    token = request.cookies.get("contextus_session")
+    if not token:
+        return None
+    try:
+        return verify_session_token(token)
+    except Exception:
+        return None
+
+
+async def _complete_task_directly(task_id: str, events: list[dict]) -> None:
+    """Завершить простую UX-задачу без LLM и сохранить replayable SSE-события."""
+    db = SessionLocal()
+    try:
+        task = db.query(AgentTask).filter(AgentTask.id == task_id).first()
+        if task is None:
+            return
+        last = (
+            db.query(AgentTaskEvent.sequence_number)
+            .filter(AgentTaskEvent.task_id == task_id)
+            .order_by(AgentTaskEvent.sequence_number.desc())
+            .first()
+        )
+        seq = (int(last[0]) + 1) if last and last[0] is not None else 0
+        for event in events:
+            payload = "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+            db.add(AgentTaskEvent(
+                task_id=task_id,
+                sequence_number=seq,
+                event_type=str(event.get("type") or "stream"),
+                payload=payload,
+            ))
+            seq += 1
+        task.status = "completed"
+        task.updated_at = datetime.utcnow()
+        db.commit()
+    finally:
+        db.close()
+
 
 @app.post("/agent/run")
 async def run_agent(request: Request, authorization: str = Header(None), db: Session = Depends(get_db)):
@@ -427,6 +478,47 @@ async def run_agent(request: Request, authorization: str = Header(None), db: Ses
     db.refresh(task)
 
     print(f"[*] Поставлена задача в очередь: {task.id} | Query: {query}")
+
+    # 3.1. P6.3-UX: короткое «ОК» привязывается сервером к актуальному предложению
+    # действия в этой беседе и для этого пользователя; модель не выбирает проект.
+    if conversation_id:
+        try:
+            from services import storyboard_ux as storyboard_ux_service
+
+            ux_user_id = _cookie_user_id(request)
+            if ux_user_id is None:
+                conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+                ux_user_id = conv.user_id if conv else None
+            decision = storyboard_ux_service.resolve_chat_consent(
+                conversation_id, ux_user_id, query, task_id=task.id,
+            )
+            if decision.get("handled"):
+                content = decision.get("content") or "Принято."
+                await _complete_task_directly(task.id, [
+                    {"type": "step", "step": "storyboard_consent", "message": "Проверяю предложение действия…"},
+                    {"type": "result", "content": content},
+                ])
+                return {"task_id": task.id, "status": "completed", "ux": decision.get("kind")}
+        except Exception as exc:  # noqa: BLE001 — UX-перехват не должен ломать обычный чат
+            logging.warning(f"P6.3-UX consent intercept failed: {exc}")
+
+        # 3.2. P6.3-UX: обычная правка без project_id должна работать в текущей беседе.
+        # Сервер привязывает контекст к беседе; проекты других бесед модель не видит.
+        try:
+            from services import storyboard_ux as storyboard_ux_service
+
+            ctx_user_id = _cookie_user_id(request)
+            if ctx_user_id is None:
+                conv_ctx = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+                ctx_user_id = conv_ctx.user_id if conv_ctx else None
+            storyboard_ctx = storyboard_ux_service.conversation_agent_context(
+                conversation_id, ctx_user_id,
+            )
+            if storyboard_ctx:
+                history = list(history or [])
+                history.append({"role": "system", "content": storyboard_ctx})
+        except Exception as exc:  # noqa: BLE001 — контекст не должен ломать обычный чат
+            logging.warning(f"P6.3-UX storyboard context injection failed: {exc}")
 
     # 4. Отправляем в ARQ
     await request.app.state.redis.enqueue_job(

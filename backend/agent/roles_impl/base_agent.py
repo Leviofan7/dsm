@@ -19,7 +19,8 @@ _TASK_REQUEST_RE = re.compile(
     r"скачай|скачайте|найди|найдите|собери|соберите|проверь|проверьте|"
     r"сделай|сделайте|напиши|напишите|исправь|исправьте|почини|почините|"
     r"запусти|запустите|проанализируй|проанализируйте|добавь|добавьте|"
-    r"создай|создайте|удали|удалите|переделай|переделайте|"
+    r"создай|создайте|придумай|придумайте|покажи|покажите|предложи|предложите|"
+    r"удали|удалите|переделай|переделайте|"
     r"выполняй|выполните|реализуй|реализуйте|настрой|настройте|обнови|обновите|"
     r"разберись|разберитесь|действуй|погнали|"
     r"не\s+спрашивай|ищи\s+сам|сам\s+ищи|хватит\s+вопросов|просто\s+сделай"
@@ -31,6 +32,35 @@ _TASK_REQUEST_RE = re.compile(
 def explicit_action_requested(query: str | None) -> bool:
     """Пользователь поставил задачу действием (а не спросил/поздоровался)."""
     return bool(_TASK_REQUEST_RE.search(query or ""))
+
+
+#: P6.1: продолжение работы с уже показанной раскадровкой (правка плана/света,
+#: длительности, одобрение, версия). Без истории это может быть обычный вопрос,
+#: поэтому контекст проверяется по history отдельно.
+_STORYBOARD_FOLLOWUP_RE = re.compile(
+    r"(второй\s+план|план\s*№?\s*\d|сохранить\s+общую\s+длительность|общую\s+длительность|"
+    r"раскадровк|сценарий\s+и\s+раскадровк|одобряю|утверждаю|подтверждаю\s+версию|"
+    r"версию\s*№?\s*\d|sbp_[a-z0-9]{6,24}|рендер\s+по\s+раскадровк|"
+    r"спокойнее|длиннее|короче|медленнее|быстрее)",
+    re.IGNORECASE,
+)
+_STORYBOARD_HISTORY_RE = re.compile(
+    r"(sbp_[a-z0-9]{6,24}|раскадровк|storyboard|cinema_creative_director|"
+    r"cinema_storyboard|план\s*№?\s*\d|shot_id|revision\s*\d)",
+    re.IGNORECASE,
+)
+
+
+def storyboard_followup_requested(query: str | None, history: list | None) -> bool:
+    """Продолжение творческой раскадровки: запрос + контекст в истории."""
+    if not _STORYBOARD_FOLLOWUP_RE.search(query or ""):
+        return False
+    hist_text = " ".join(
+        str(msg.get("content") or "")
+        for msg in (history or [])
+        if isinstance(msg, dict)
+    )
+    return bool(_STORYBOARD_HISTORY_RE.search(hist_text))
 
 
 class BaseAgent:
@@ -132,7 +162,8 @@ class BaseAgent:
             messages.append({"role": "user", "content": query})
 
         can_delegate = "delegate_task" in self._tool_names()
-        force_action = can_delegate and explicit_action_requested(query)
+        creative_followup = can_delegate and storyboard_followup_requested(query, history)
+        force_action = can_delegate and (explicit_action_requested(query) or creative_followup)
         corrections = 0
         max_rounds = 10
 
@@ -183,6 +214,17 @@ class BaseAgent:
                             "Ты не выполняешь задачу сам. Вызови инструмент `delegate_task`: "
                             "`target_agent` из списка доступных агентов, `complexity` (light|heavy) "
                             "и `structured_prompt` с полным ТЗ для агента."
+                        )
+                    elif creative_followup:
+                        correction = (
+                            "[СИСТЕМНАЯ КОМАНДА] Это продолжение/согласование уже показанной "
+                            "раскадровки Cinema (правка плана/длительности/света, одобрение версии "
+                            "или рендер по раскадровке). Ты НЕ выполняешь это сам и НЕ имеешь права "
+                            "выдумывать новую revision, длительности или артефакты. Немедленно вызови "
+                            "`delegate_task` с `target_agent=\"cinema_creative_director\"`, "
+                            "`complexity=\"light\"` и `structured_prompt`, в котором передай исходный "
+                            "запрос пользователя и контекст проекта из истории: project_id `sbp_...`, "
+                            "текущую версию/revision и её storyboard_hash (если есть). Текст в чат не пиши."
                         )
                     else:
                         correction = (

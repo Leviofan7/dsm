@@ -16,11 +16,15 @@ export async function POST(req: NextRequest) {
     // All requests now go through the FastAPI backend orchestrator!
     // The orchestrator will decide whether to use the browser or answer directly
     // based on its task classification LLM.
+    // P6.3-UX: сессия браузера нужна backend, чтобы привязать короткое «ОК» к
+    // предложению именно этого пользователя (а не выбирать проект по БД).
+    const cookie = req.headers.get("cookie") || ""
     const res = await fetch("http://127.0.0.1:8000/agent/run", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${WORKER_SECRET}`,
+        ...(cookie ? { Cookie: cookie } : {}),
       },
       body: JSON.stringify({
         query: lastMessage.content,

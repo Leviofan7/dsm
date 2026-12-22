@@ -406,3 +406,294 @@ class RunJournal(Base):
     tags = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CinemaStoryboardProject(Base):
+    """P6.1: проект творческой раскадровки (состояние и текущая версия)."""
+
+    __tablename__ = "cinema_storyboard_projects"
+
+    id = Column(String(40), primary_key=True)  # project_id вида sbp_...
+    status = Column(String(30), nullable=False, default="brief", index=True)
+    schema_version = Column(String(40), nullable=False, default="cinema/storyboard/v1")
+    original_request = Column(Text, nullable=True)
+    normalized_brief = Column(Text, nullable=True)
+    current_revision = Column(Integer, nullable=True)
+    latest_hash = Column(String(64), nullable=True)
+    request_id = Column(String(128), nullable=True, unique=True)
+    created_by_task_id = Column(String(36), nullable=True, index=True)
+    active_task_id = Column(String(36), nullable=True, index=True)
+    cancel_reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CinemaStoryboardRevision(Base):
+    """P6.1: неизменяемая версия раскадровки (brief, документ, hash, provenance)."""
+
+    __tablename__ = "cinema_storyboard_revisions"
+    __table_args__ = (
+        UniqueConstraint("project_id", "revision", name="uq_storyboard_project_revision"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    revision = Column(Integer, nullable=False)
+    schema_version = Column(String(40), nullable=False, default="cinema/storyboard/v1")
+    brief_json = Column(Text, nullable=False)
+    storyboard_json = Column(Text, nullable=False)
+    normalized_spec_json = Column(Text, nullable=False)
+    storyboard_hash = Column(String(64), nullable=False, index=True)
+    provenance_json = Column(Text, nullable=False)
+    unresolved_json = Column(Text, nullable=False)
+    created_by_role = Column(String(64), nullable=True)
+    task_id = Column(String(36), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CinemaStoryboardApproval(Base):
+    """P6.1: согласование конкретной revision и её hash (не «одобрение вообще»)."""
+
+    __tablename__ = "cinema_storyboard_approvals"
+    __table_args__ = (
+        UniqueConstraint("project_id", "revision", name="uq_storyboard_approval_revision"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    revision = Column(Integer, nullable=False)
+    storyboard_hash = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False, default="pending", index=True)  # pending|approved|superseded|withdrawn
+    requested_at = Column(DateTime, default=datetime.utcnow)
+    decided_at = Column(DateTime, nullable=True)
+    decided_by = Column(String(64), nullable=True)
+    decision_text = Column(Text, nullable=True)
+    task_id = Column(String(36), nullable=True, index=True)
+
+
+class CinemaStoryboardContribution(Base):
+    """P6.1: фактический вызов специалиста творческой команды (учёт бюджета и provenance)."""
+
+    __tablename__ = "cinema_storyboard_contributions"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(String(40), nullable=True, index=True)
+    task_id = Column(String(36), nullable=True, index=True)
+    coordinator_role = Column(String(64), nullable=False, default="cinema_creative_director")
+    role = Column(String(64), nullable=False, index=True)
+    model = Column(String(120), nullable=True)
+    mode = Column(String(20), nullable=True)
+    call_kind = Column(String(20), nullable=False, default="base")  # base|extra
+    status = Column(String(20), nullable=False, default="running", index=True)  # running|completed|failed|timeout|cancelled
+    prompt_hash = Column(String(64), nullable=True)
+    content_text = Column(Text, nullable=True)
+    content_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    duration_ms = Column(Integer, nullable=True)
+    tokens_in = Column(Integer, nullable=True)
+    tokens_out = Column(Integer, nullable=True)
+    cost_usd = Column(Float, nullable=True)
+    subtask_id = Column(String(36), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CinemaStoryboardUsage(Base):
+    """P6.1: фактические LLM-вызовы творческих ролей (токены/длительность; cost — null, если биллинга нет)."""
+
+    __tablename__ = "cinema_storyboard_usage"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(String(40), nullable=True, index=True)
+    task_id = Column(String(36), nullable=True, index=True)
+    role = Column(String(64), nullable=False, index=True)
+    model = Column(String(120), nullable=True)
+    mode = Column(String(20), nullable=True)
+    call_kind = Column(String(30), nullable=False, default="coordinator_round")
+    duration_ms = Column(Integer, nullable=True)
+    tokens_in = Column(Integer, nullable=True)
+    tokens_out = Column(Integer, nullable=True)
+    cost_usd = Column(Float, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CinemaStoryboardQualityCheck(Base):
+    """P6.4: журнал жёстких гейтов качества и кругов автоматической переделки."""
+
+    __tablename__ = "cinema_storyboard_quality_checks"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    task_id = Column(String(36), nullable=True, index=True)
+    action = Column(String(40), nullable=False, index=True)  # save_revision | revise_shot | preview_qa
+    round = Column(Integer, nullable=False, default=1)
+    status = Column(String(20), nullable=False, default="rejected", index=True)
+    error_code = Column(String(64), nullable=True)
+    errors_json = Column(Text, nullable=True)
+    metrics_json = Column(Text, nullable=True)
+    previous_metrics_json = Column(Text, nullable=True)
+    candidate_hash = Column(String(64), nullable=True, index=True)
+    base_revision = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CinemaStoryboardRenderJob(Base):
+    """P6.2: связь storyboard-версии (project/revision/hash) с заданием очереди Cinema."""
+
+    __tablename__ = "cinema_storyboard_render_jobs"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    revision = Column(Integer, nullable=False)
+    storyboard_hash = Column(String(64), nullable=False)
+    profile = Column(String(20), nullable=False, default="draft")
+    request_id = Column(String(128), nullable=False, unique=True)
+    cinema_project_id = Column(String(40), nullable=True)
+    cinema_revision = Column(Integer, nullable=True)
+    job_id = Column(String(64), nullable=True, index=True)
+    state = Column(String(30), nullable=True)
+    output_dir = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CinemaStoryboardFinalApproval(Base):
+    """P6.3: отдельное явное разрешение пользователя на final конкретной revision/черновика."""
+
+    __tablename__ = "cinema_storyboard_final_approvals"
+    __table_args__ = (
+        UniqueConstraint("project_id", "revision", name="uq_storyboard_final_approval_revision"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    revision = Column(Integer, nullable=False)
+    storyboard_hash = Column(String(64), nullable=False)
+    draft_job_id = Column(String(64), nullable=True, index=True)
+    status = Column(String(20), nullable=False, default="approved", index=True)  # approved|superseded|withdrawn
+    decided_at = Column(DateTime, default=datetime.utcnow)
+    decided_by = Column(String(64), nullable=True)
+    decision_text = Column(Text, nullable=True)
+    task_id = Column(String(36), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CinemaStoryboardProposal(Base):
+    """P6.3-UX: одно актуальное предложение действия для беседы/пользователя.
+
+    Хранит устойчивую привязку conversation/user + project/revision/hash + action
+    (draft|final) + сообщение/карточку, в которой предложение показано. Короткое
+    «ОК» и кнопка интерфейса разрешают только это предложение.
+    """
+
+    __tablename__ = "cinema_storyboard_proposals"
+    __table_args__ = (
+        UniqueConstraint("project_id", "revision", "action", name="uq_storyboard_proposal_action"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    conversation_id = Column(String(36), nullable=False, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    revision = Column(Integer, nullable=False)
+    storyboard_hash = Column(String(64), nullable=False)
+    action = Column(String(20), nullable=False)  # draft | final
+    status = Column(String(20), nullable=False, default="active", index=True)
+    # active | accepted | superseded | withdrawn | failed
+    title = Column(String(255), nullable=False, default="")
+    prompt = Column(Text, nullable=False, default="")
+    card_message_id = Column(String(36), nullable=True, index=True)
+    draft_job_id = Column(String(64), nullable=True, index=True)
+    estimate_text = Column(String(255), nullable=True)
+    quality_note = Column(Text, nullable=True)
+    payload_json = Column(Text, nullable=True)
+    result_json = Column(Text, nullable=True)
+    decision_event_id = Column(String(100), nullable=True)
+    decision_source = Column(String(20), nullable=True)  # button | chat_ok | chat_command
+    decided_by = Column(String(64), nullable=True)
+    decision_text = Column(Text, nullable=True)
+    decision_task_id = Column(String(36), nullable=True, index=True)
+    decided_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CinemaStoryboardProposalEvent(Base):
+    """P6.3-UX: идемпотентный журнал реальных событий согласия (кнопка/сообщение)."""
+
+    __tablename__ = "cinema_storyboard_proposal_events"
+
+    event_id = Column(String(100), primary_key=True)
+    proposal_id = Column(
+        String(36),
+        ForeignKey("cinema_storyboard_proposals.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    conversation_id = Column(String(36), nullable=False, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    source = Column(String(20), nullable=False)  # button | chat
+    text = Column(Text, nullable=True)
+    task_id = Column(String(36), nullable=True, index=True)
+    message_id = Column(String(36), nullable=True)
+    result_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CinemaStoryboardPreview(Base):
+    """P6.3-UX: кэш видимого результата draft (плеер, кадры, QA) для версии."""
+
+    __tablename__ = "cinema_storyboard_previews"
+    __table_args__ = (
+        UniqueConstraint("project_id", "revision", "job_id", name="uq_storyboard_preview_job"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    revision = Column(Integer, nullable=False)
+    storyboard_hash = Column(String(64), nullable=False)
+    job_id = Column(String(64), nullable=False, index=True)
+    artifacts_json = Column(Text, nullable=False, default="[]")
+    frames_json = Column(Text, nullable=False, default="[]")
+    video_json = Column(Text, nullable=True)
+    contact_sheet_json = Column(Text, nullable=True)
+    qa_json = Column(Text, nullable=True)
+    synced_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
