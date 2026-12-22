@@ -79,6 +79,12 @@ _MOTION_ANY_RE = re.compile(
     r"приближ|отдал|обл[её]т|дуг|статичн|неподвижн|dolly|arc|static|движени",
     re.I,
 )
+_MOTION_PROHIBITION_RE = re.compile(
+    r"(?:не\s+(?:делай|делайте|используй|используйте|ставь|ставьте|надо|нужен|нужна|"
+    r"нужно|хочу|хотим|должен|должна|должно|применяй|применяйте|добавляй|добавляйте)|"
+    r"без|запрещ\w*|исключи\w*|убери\w*|избег\w*)",
+    re.I,
+)
 
 
 def _detect_motion_type(text: str) -> str | None:
@@ -117,6 +123,9 @@ def parse_motion_constraints(
     if not sentences:
         sentences = [raw]
     for sentence in sentences:
+        # «не делай облёт» — это запрет, а не положительное требование облёта.
+        if _MOTION_PROHIBITION_RE.search(sentence):
+            continue
         targets: list[int] = []
         for match in _PLAN_NUMBER_RE.finditer(sentence):
             try:
@@ -178,11 +187,70 @@ def parse_motion_constraints(
     return list(constraints.values())
 
 
-def parse_gate_overrides(text: str) -> dict[str, Any]:
-    """Явное разрешение пользователя снять конкретное правило гейта (кодом).
+def parse_motion_prohibitions(
+    text: str,
+    shots: list[dict[str, Any]],
+    *,
+    target_shot_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Явные запреты движения: «не делай облёт», «без приближения», «не ставь static».
 
-    Разрешение читается только из реального сообщения пользователя; обычная просьба
-    «спокойнее/темнее» без слов разрешения гейт не отключает.
+    Источник — только AgentTask.query. Возвращает список с `forbidden_motion`.
+    """
+    raw = str(text or "").strip()
+    if not raw or not shots:
+        return []
+    shot_ids = [str(s.get("shot_id") or "") for s in shots]
+    out: dict[str, dict[str, Any]] = {}
+    for sentence in [p.strip() for p in re.split(r"[.!?\n;]+", raw) if p.strip()]:
+        if not _MOTION_PROHIBITION_RE.search(sentence):
+            continue
+        motion = _detect_motion_type(sentence)
+        if motion is None:
+            continue
+        targets: list[int] = []
+        for match in _PLAN_NUMBER_RE.finditer(sentence):
+            try:
+                idx = int(match.group(1)) - 1
+            except ValueError:
+                continue
+            if 0 <= idx < len(shots) and idx not in targets:
+                targets.append(idx)
+        low = sentence.lower()
+        for idx, sid in enumerate(shot_ids):
+            if sid and sid.lower() in low and idx not in targets:
+                targets.append(idx)
+        if not targets and target_shot_id and target_shot_id in shot_ids:
+            targets = [shot_ids.index(target_shot_id)]
+        if not targets:
+            # общий запрет без номера плана: применяем ко всем планам
+            targets = list(range(len(shots)))
+        for idx in targets:
+            sid = shot_ids[idx]
+            if not sid:
+                continue
+            existing = out.get(sid)
+            if existing:
+                if motion not in existing["forbidden_motions"]:
+                    existing["forbidden_motions"].append(motion)
+            else:
+                out[sid] = {
+                    "shot_id": sid,
+                    "shot_index": idx,
+                    "forbidden_motion": motion,
+                    "forbidden_motions": [motion],
+                    "negative": True,
+                    "evidence": sentence[:300],
+                    "source": "user_task_query",
+                }
+    return list(out.values())
+
+
+def parse_gate_overrides(text: str) -> dict[str, Any]:
+    """Явное разрешение/запрет пользователя для правил гейта (только AgentTask.query).
+
+    «Разрешаю исключение...» выставляет allow_*; «Не разрешаю...» выставляет deny_*,
+    чтобы более позднее сообщение могло снять ранее выданное разрешение.
     """
     result: dict[str, Any] = {
         "explicit": False,
@@ -190,7 +258,12 @@ def parse_gate_overrides(text: str) -> dict[str, Any]:
         "allow_adjacent_repeat": False,
         "allow_many_static": False,
         "allow_low_light": False,
+        "deny_weak_motion": False,
+        "deny_adjacent_repeat": False,
+        "deny_many_static": False,
+        "deny_low_light": False,
         "evidence": [],
+        "denials": [],
     }
     raw = str(text or "").strip()
     if not raw:
@@ -199,7 +272,7 @@ def parse_gate_overrides(text: str) -> dict[str, Any]:
         sentence = sentence.strip()
         if not sentence or "?" in sentence:
             continue
-        if not _PERMISSION_WORD_RE.search(sentence) or _NEGATED_PERMISSION_RE.search(sentence):
+        if not _PERMISSION_WORD_RE.search(sentence):
             continue
         low = sentence.lower()
         adjacent = bool(_ADJACENT_PERMISSION_RE.search(low))
@@ -209,8 +282,26 @@ def parse_gate_overrides(text: str) -> dict[str, Any]:
         generic = bool(_GENERIC_EXCEPTION_RE.search(low))
         if not (adjacent or weak or static or light or generic):
             continue
-        result["explicit"] = True
         motion_any = bool(_MOTION_ANY_RE.search(low))
+        negated = bool(_NEGATED_PERMISSION_RE.search(sentence))
+        if negated:
+            result["denials"].append(sentence[:300])
+            if adjacent or (generic and motion_any):
+                result["deny_adjacent_repeat"] = True
+            if weak or (static and generic) or (generic and motion_any and not static):
+                result["deny_weak_motion"] = True
+            if static:
+                result["deny_many_static"] = True
+                result["deny_adjacent_repeat"] = True
+            if light:
+                result["deny_low_light"] = True
+            if generic and not (adjacent or weak or static or light):
+                result["deny_weak_motion"] = True
+                result["deny_adjacent_repeat"] = True
+                result["deny_many_static"] = True
+                result["deny_low_light"] = True
+            continue
+        result["explicit"] = True
         if adjacent or (generic and motion_any):
             result["allow_adjacent_repeat"] = True
         if weak or (static and generic) or (generic and motion_any and not static):
@@ -228,6 +319,117 @@ def parse_gate_overrides(text: str) -> dict[str, Any]:
         result["evidence"].append(sentence[:300])
     result["explicit"] = bool(result["evidence"])
     return result
+
+
+def merge_user_policy(
+    stored: dict[str, Any] | None,
+    *,
+    constraints: list[dict[str, Any]] | None,
+    prohibitions: list[dict[str, Any]] | None,
+    overrides: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Слить сохранённые требования/разрешения проекта с текущим сообщением.
+
+    Ранее выданные требования и разрешения сохраняются, пока пользователь сам
+    не изменит требование или не скажет «не разрешаю...».
+    """
+    stored = stored if isinstance(stored, dict) else {}
+    merged_constraints: dict[str, dict[str, Any]] = {
+        str(c.get("shot_id")): dict(c)
+        for c in (stored.get("constraints") or [])
+        if isinstance(c, dict) and c.get("shot_id")
+    }
+    merged_prohibitions: dict[str, dict[str, Any]] = {
+        str(p.get("shot_id")): dict(p)
+        for p in (stored.get("prohibitions") or [])
+        if isinstance(p, dict) and p.get("shot_id")
+    }
+    stored_overrides = stored.get("overrides") if isinstance(stored.get("overrides"), dict) else {}
+    merged_overrides: dict[str, Any] = {
+        "explicit": bool(stored_overrides.get("explicit")),
+        "allow_weak_motion": bool(stored_overrides.get("allow_weak_motion")),
+        "allow_adjacent_repeat": bool(stored_overrides.get("allow_adjacent_repeat")),
+        "allow_many_static": bool(stored_overrides.get("allow_many_static")),
+        "allow_low_light": bool(stored_overrides.get("allow_low_light")),
+        "evidence": list(stored_overrides.get("evidence") or []),
+        "denials": list(stored_overrides.get("denials") or []),
+    }
+
+    def _families_for_motion(motion: str) -> set[str]:
+        if motion in ("dolly_in", "dolly_out", "dolly"):
+            return {"dolly_in", "dolly_out", "dolly"}
+        if motion in ("arc_cw", "arc_ccw", "arc"):
+            return {"arc", "arc_cw", "arc_ccw"}
+        return {motion}
+
+    for new_c in constraints or []:
+        sid = str(new_c.get("shot_id") or "")
+        if not sid:
+            continue
+        req = str(new_c.get("required_motion") or "")
+        # новое явное требование вытесняет прежнее для этого плана
+        merged_constraints[sid] = dict(new_c)
+        # и снимает запрет того же семейства движения
+        existing_p = merged_prohibitions.get(sid)
+        if existing_p:
+            fam = _families_for_motion(req)
+            left = [m for m in existing_p.get("forbidden_motions") or [] if m not in fam]
+            if left:
+                existing_p["forbidden_motions"] = left
+                existing_p["forbidden_motion"] = left[0]
+            else:
+                merged_prohibitions.pop(sid, None)
+
+    for new_p in prohibitions or []:
+        sid = str(new_p.get("shot_id") or "")
+        if not sid:
+            continue
+        fam = _families_for_motion(str(new_p.get("forbidden_motion") or ""))
+        if sid in merged_constraints and str(merged_constraints[sid].get("required_motion") or "") in fam:
+            merged_constraints.pop(sid, None)
+        existing_p = merged_prohibitions.get(sid)
+        if existing_p:
+            existing_p["forbidden_motions"] = sorted(set(existing_p.get("forbidden_motions") or []) | fam)
+            existing_p["forbidden_motion"] = (new_p.get("forbidden_motion") or existing_p["forbidden_motions"][0])
+            existing_p["evidence"] = new_p.get("evidence") or existing_p.get("evidence")
+        else:
+            merged_prohibitions[sid] = {
+                **new_p,
+                "forbidden_motions": sorted(set(new_p.get("forbidden_motions") or fam)),
+            }
+
+    if isinstance(overrides, dict):
+        for flag in ("allow_weak_motion", "allow_adjacent_repeat", "allow_many_static", "allow_low_light"):
+            if overrides.get(flag):
+                merged_overrides[flag] = True
+        if overrides.get("explicit"):
+            merged_overrides["explicit"] = True
+        for deny_flag, allow_flag in (
+            ("deny_weak_motion", "allow_weak_motion"),
+            ("deny_adjacent_repeat", "allow_adjacent_repeat"),
+            ("deny_many_static", "allow_many_static"),
+            ("deny_low_light", "allow_low_light"),
+        ):
+            if overrides.get(deny_flag):
+                merged_overrides[allow_flag] = False
+                merged_overrides["explicit"] = False
+        for item in overrides.get("evidence") or []:
+            if item not in merged_overrides["evidence"]:
+                merged_overrides["evidence"].append(item)
+        for item in overrides.get("denials") or []:
+            if item not in merged_overrides["denials"]:
+                merged_overrides["denials"].append(item)
+        merged_overrides["explicit"] = bool(
+            merged_overrides.get("allow_weak_motion")
+            or merged_overrides.get("allow_adjacent_repeat")
+            or merged_overrides.get("allow_many_static")
+            or merged_overrides.get("allow_low_light")
+        )
+    return {
+        "constraints": list(merged_constraints.values()),
+        "prohibitions": list(merged_prohibitions.values()),
+        "overrides": merged_overrides,
+    }
 
 
 def motion_matches_constraint(motion_key: str, required_motion: str) -> bool:
@@ -279,6 +481,52 @@ def motion_constraint_errors(
                 f"План {idx + 1} ({sid}): пользователь явно задал «{labels.get(required, required)}», "
                 f"а выбрано «{actual.get('motion_label')}». Не подменяй тип движения ради гейта — "
                 "верни запрошенное движение или объясни конфликт и предложи варианты."
+            ),
+        })
+    return errors
+
+
+def motion_prohibition_errors(
+    shots: list[dict[str, Any]],
+    prohibitions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Отказ, если выбран тип движения, явно запрещённый пользователем («не делай облёт»)."""
+    if not prohibitions:
+        return []
+    by_id = {str(s.get("shot_id") or ""): (i, s) for i, s in enumerate(shots)}
+    errors: list[dict[str, Any]] = []
+    for prohibition in prohibitions:
+        sid = str(prohibition.get("shot_id") or "")
+        if sid not in by_id:
+            continue
+        idx, shot = by_id[sid]
+        actual = shot_motion_metrics(shot, idx)
+        actual_key = str(actual.get("motion_key") or "")
+        forbidden = prohibition.get("forbidden_motions") or [prohibition.get("forbidden_motion")]
+        if not any(
+            motion_matches_constraint(actual_key, str(item))
+            for item in forbidden if item
+        ):
+            continue
+        errors.append({
+            "code": "USER_MOTION_CONSTRAINT_VIOLATION",
+            "constraint_kind": "prohibition",
+            "shot_id": sid,
+            "shot_index": idx,
+            "forbidden_motion": forbidden[0] if forbidden else None,
+            "forbidden_motions": list(forbidden),
+            "actual_motion": actual_key,
+            "actual_motion_label": actual.get("motion_label"),
+            "user_constraint": prohibition,
+            "options": [
+                f"выбрать для плана {idx + 1} ({sid}) движение, не запрещённое пользователем",
+                "уточнить у пользователя, если запрет нужно снять",
+            ],
+            "message": (
+                f"План {idx + 1} ({sid}): пользователь явно запретил "
+                f"«{', '.join(str(x) for x in forbidden if x)}», а выбрано "
+                f"«{actual.get('motion_label')}». Не подменяй требование пользователя — "
+                "выбери другое движение или уточни запрет."
             ),
         })
     return errors

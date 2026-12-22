@@ -19,6 +19,7 @@ from models import (
     CinemaStoryboardRenderJob,
     CinemaStoryboardRevision,
     CinemaStoryboardUsage,
+    CinemaStoryboardUserPolicy,
 )
 from services import storyboard as sb
 from services import storyboard_quality as q
@@ -32,6 +33,7 @@ def _clean_quality_tables():
     db = sb.SessionLocal()
     try:
         for model in (
+            CinemaStoryboardUserPolicy,
             CinemaStoryboardQualityCheck,
             CinemaStoryboardPreview,
             CinemaStoryboardFinalApproval,
@@ -283,6 +285,138 @@ def test_explicit_motion_not_substituted_and_user_permission_lifts_gate():
     assert gate["metrics"]["min_dolly_relative_change"] < q.MIN_DOLLY_RELATIVE_CHANGE
     assert gate["metrics"]["adjacent_repeat_count"] == 1
     assert gate["user_constraints"][0]["required_motion"] == "dolly_in"
+
+
+def test_user_constraints_and_permission_persist_across_tasks():
+    task_id, project_id = _new_project()
+    _save(project_id, task_id, _e2e_payload())
+
+    # Задача 1: явно задаём приближение плану 2 и разрешаем weak/adjacent.
+    task1 = _task(
+        "Сделай план 2 спокойнее и темнее: медленное приближение, почти статичное, "
+        "ключевой свет 0.9. Разрешаю исключение: два приближения подряд и "
+        "почти статичное движение ниже порога."
+    )
+    _team_contribute(project_id, task1, roles=("cinema_cinematographer",))
+    _record_coordinator_usage(task1)
+    revised = sb.revise_shot(
+        project_id, revision=1, shot_id="sh2_purpose_reveal",
+        patch={"camera": _dolly_cam(5.2, 4.5),
+               "lighting": {"key_intensity": 0.9, "key_direction_deg": 60.0}},
+        task_id=task1, reason="спокойнее и темнее",
+    )
+    assert revised["revision"] == 2
+
+    # Задача 2: правим ДРУГОЙ план, без повторения требования/разрешения.
+    task2 = _task("Сделай план 3 длиннее на 500 мс, остальные планы не меняй")
+    _team_contribute(project_id, task2, roles=("cinema_editor_sound",))
+    _record_coordinator_usage(task2)
+    revised2 = sb.revise_shot(
+        project_id, revision=2, shot_id="sh3_scale_earth",
+        patch={"duration_ms": 5000},
+        redistributions={"sh4_final": {"duration_ms": 2500}},
+        task_id=task2, reason="план 3 длиннее",
+    )
+    assert revised2["revision"] == 3
+    gate2 = revised2["quality_gate"]
+    # Требование плана 2 и разрешение сохранились в проекте.
+    assert gate2["user_constraints"][0]["shot_id"] == "sh2_purpose_reveal"
+    assert gate2["user_constraints"][0]["required_motion"] == "dolly_in"
+    assert gate2["gate_overrides"]["allow_weak_motion"] is True
+    assert gate2["gate_overrides"]["allow_adjacent_repeat"] is True
+    applied = {item["rule"] for item in gate2["overrides_applied"]}
+    assert {"motion_too_weak", "adjacent_motion_repeat"} <= applied
+
+    # Задача 3: без упоминания движения пытаемся подменить план 2 на облёт —
+    # сохранённое требование приближения должно отклонить.
+    task3 = _task("Сделай план 2 короче на 500 мс, остальные планы не меняй")
+    _team_contribute(project_id, task3, roles=("cinema_editor_sound",))
+    _record_coordinator_usage(task3)
+    with pytest.raises(sb.StoryboardError) as ei:
+        sb.revise_shot(
+            project_id, revision=3, shot_id="sh2_purpose_reveal",
+            patch={"camera": _arc_cam(-30.0, -10.0, radius=5.2), "duration_ms": 3500},
+            redistributions={"sh3_scale_earth": {"duration_ms": 5500}},
+            task_id=task3, reason="изменить план 2",
+        )
+    assert ei.value.code == "USER_MOTION_CONSTRAINT_VIOLATION"
+    assert ei.value.details["current_revision_preserved"] == 3
+    db = sb.SessionLocal()
+    try:
+        policy = db.query(CinemaStoryboardUserPolicy).filter_by(project_id=project_id).one()
+        assert "sh2_purpose_reveal" in policy.constraints_json
+        assert policy.overrides_json
+    finally:
+        db.close()
+
+
+def test_negated_permission_does_not_grant_exception():
+    neg = q.parse_gate_overrides(
+        "Не разрешаю исключение: два приближения подряд и почти статичное движение ниже порога."
+    )
+    assert neg["explicit"] is False
+    assert neg["allow_adjacent_repeat"] is False
+    assert neg["allow_weak_motion"] is False
+    assert neg["deny_adjacent_repeat"] is True
+    assert neg["deny_weak_motion"] is True
+    assert neg["denials"]
+
+    task_id, project_id = _new_project()
+    _save(project_id, task_id, _e2e_payload())
+    task = _task(
+        "Не разрешаю исключение: два приближения подряд. Сделай план 2 спокойнее: "
+        "медленное приближение, почти статичное, ключевой свет 0.9."
+    )
+    _team_contribute(project_id, task, roles=("cinema_cinematographer",))
+    _record_coordinator_usage(task)
+    with pytest.raises(sb.StoryboardError) as ei:
+        sb.revise_shot(
+            project_id, revision=1, shot_id="sh2_purpose_reveal",
+            patch={"camera": _dolly_cam(5.2, 4.5),
+                   "lighting": {"key_intensity": 0.9, "key_direction_deg": 60.0}},
+            task_id=task, reason="спокойнее",
+        )
+    codes = {e.get("code") for e in ei.value.details["errors"]}
+    assert "MOTION_TOO_WEAK" in codes
+    assert "ADJACENT_MOTION_REPEAT" in codes
+    assert ei.value.details["gate_overrides"]["allow_weak_motion"] is False
+    assert ei.value.details["gate_overrides"]["allow_adjacent_repeat"] is False
+
+
+def test_forbidden_arc_is_not_parsed_as_required_arc_and_rejects_arc():
+    shots = _e2e_payload()["shots"]
+    assert q.parse_motion_constraints("Не делай облёт в плане 2", shots, target_shot_id="sh2_purpose_reveal") == []
+    prohibitions = q.parse_motion_prohibitions("Не делай облёт в плане 2", shots)
+    assert prohibitions and prohibitions[0]["forbidden_motion"] == "arc"
+
+    task_id, project_id = _new_project()
+    _save(project_id, task_id, _e2e_payload())
+    task = _task("Не делай облёт в плане 2: сделай план 2 длиннее на 500 мс")
+    _team_contribute(project_id, task, roles=("cinema_editor_sound",))
+    _record_coordinator_usage(task)
+    with pytest.raises(sb.StoryboardError) as ei:
+        sb.revise_shot(
+            project_id, revision=1, shot_id="sh2_purpose_reveal",
+            patch={"duration_ms": 4500},
+            redistributions={"sh4_final": {"duration_ms": 2500}},
+            task_id=task, reason="длиннее, без облёта",
+        )
+    assert ei.value.code == "USER_MOTION_CONSTRAINT_VIOLATION"
+    assert ei.value.details["errors"][0]["constraint_kind"] == "prohibition"
+    assert "arc" in ei.value.details["errors"][0]["forbidden_motions"]
+
+    # Запрет сохраняется и в следующей задаче без повторения «не делай облёт».
+    task2 = _task("Сделай план 2 ещё длиннее на 500 мс")
+    _team_contribute(project_id, task2, roles=("cinema_editor_sound",))
+    _record_coordinator_usage(task2)
+    with pytest.raises(sb.StoryboardError) as ei2:
+        sb.revise_shot(
+            project_id, revision=1, shot_id="sh2_purpose_reveal",
+            patch={"duration_ms": 5000},
+            redistributions={"sh4_final": {"duration_ms": 2000}},
+            task_id=task2, reason="ещё длиннее",
+        )
+    assert ei2.value.code == "USER_MOTION_CONSTRAINT_VIOLATION"
 
 
 def test_explicit_static_conflict_and_permission():

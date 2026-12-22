@@ -552,6 +552,28 @@ class CinemaStoryboardQualityCheck(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class CinemaStoryboardUserPolicy(Base):
+    """P6.4: сохранённые требования пользователя к движению и разрешения гейта.
+
+    Хранятся на уровне проекта, чтобы явное требование/разрешение из первой задачи
+    не терялось при последующих правках других планов.
+    """
+
+    __tablename__ = "cinema_storyboard_user_policies"
+
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    constraints_json = Column(Text, nullable=False, default="[]")
+    prohibitions_json = Column(Text, nullable=False, default="[]")
+    overrides_json = Column(Text, nullable=False, default="{}")
+    updated_by_task_id = Column(String(36), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class CinemaStoryboardRenderJob(Base):
     """P6.2: связь storyboard-версии (project/revision/hash) с заданием очереди Cinema."""
 

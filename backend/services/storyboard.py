@@ -35,6 +35,7 @@ from models import (
     CinemaStoryboardPreview,
     CinemaStoryboardQualityCheck,
     CinemaStoryboardRenderJob,
+    CinemaStoryboardUserPolicy,
     CinemaStoryboardRevision,
     CinemaStoryboardUsage,
     ExecutionTrace,
@@ -829,6 +830,98 @@ def _task_query_text(db, task_id: str | None) -> str:
     return str(task.query or "") if task else ""
 
 
+def _default_gate_overrides() -> dict[str, Any]:
+    return {
+        "explicit": False,
+        "allow_weak_motion": False,
+        "allow_adjacent_repeat": False,
+        "allow_many_static": False,
+        "allow_low_light": False,
+        "deny_weak_motion": False,
+        "deny_adjacent_repeat": False,
+        "deny_many_static": False,
+        "deny_low_light": False,
+        "evidence": [],
+        "denials": [],
+    }
+
+
+def _load_user_policy(db, project_id: str) -> dict[str, Any]:
+    ensure_tables()
+    row = (
+        db.query(CinemaStoryboardUserPolicy)
+        .filter(CinemaStoryboardUserPolicy.project_id == project_id)
+        .first()
+    )
+    if row is None:
+        return {
+            "constraints": [],
+            "prohibitions": [],
+            "overrides": _default_gate_overrides(),
+        }
+    def _loads(value: str | None, default: Any) -> Any:
+        try:
+            return json.loads(value) if value else default
+        except Exception:  # noqa: BLE001
+            return default
+    overrides = _default_gate_overrides()
+    stored_overrides = _loads(row.overrides_json, {})
+    if isinstance(stored_overrides, dict):
+        overrides.update(stored_overrides)
+    return {
+        "constraints": _loads(row.constraints_json, []),
+        "prohibitions": _loads(row.prohibitions_json, []),
+        "overrides": overrides,
+    }
+
+
+def _resolve_user_policy(
+    db,
+    project_id: str,
+    task_id: str | None,
+    shots: list[dict[str, Any]],
+    *,
+    target_shot_id: str | None = None,
+) -> dict[str, Any]:
+    """Прочитать/обновить и сохранить требования пользователя уровня проекта.
+
+    Требования и разрешения из первой задачи сохраняются при последующих правках
+    других планов; отрицания «не разрешаю...» снимают ранее выданные allow_*.
+    """
+    text = _task_query_text(db, task_id)
+    constraints = quality.parse_motion_constraints(text, shots, target_shot_id=target_shot_id)
+    prohibitions = quality.parse_motion_prohibitions(text, shots, target_shot_id=target_shot_id)
+    overrides = quality.parse_gate_overrides(text)
+    stored = _load_user_policy(db, project_id)
+    merged = quality.merge_user_policy(
+        stored,
+        constraints=constraints,
+        prohibitions=prohibitions,
+        overrides=overrides,
+    )
+    changed = bool(text and (
+        constraints
+        or prohibitions
+        or overrides.get("explicit")
+        or overrides.get("denials")
+    ))
+    if changed:
+        row = (
+            db.query(CinemaStoryboardUserPolicy)
+            .filter(CinemaStoryboardUserPolicy.project_id == project_id)
+            .first()
+        )
+        if row is None:
+            row = CinemaStoryboardUserPolicy(project_id=project_id)
+            db.add(row)
+        row.constraints_json = json.dumps(merged["constraints"], ensure_ascii=False)
+        row.prohibitions_json = json.dumps(merged["prohibitions"], ensure_ascii=False)
+        row.overrides_json = json.dumps(merged["overrides"], ensure_ascii=False)
+        row.updated_by_task_id = str(task_id) if task_id else None
+        db.commit()
+    return merged
+
+
 def _enrich_user_conflicts(
     errors: list[dict[str, Any]],
     constraints: list[dict[str, Any]],
@@ -1261,6 +1354,7 @@ def ensure_tables() -> None:
         CinemaStoryboardUsage,
         CinemaStoryboardQualityCheck,
         CinemaStoryboardPreview,
+        CinemaStoryboardUserPolicy,
         CinemaStoryboardRenderJob,
         CinemaStoryboardFinalApproval,
     ):
@@ -1683,11 +1777,15 @@ def save_revision(
         )
         # P6.4: жёсткие гейты кодом до сохранения версии. Явные требования пользователя
         # (тип движения/static) и явные разрешения читаются только из AgentTask.query.
-        user_text = _task_query_text(db, task_id)
-        user_constraints = quality.parse_motion_constraints(user_text, payload["shots"])
-        gate_overrides = quality.parse_gate_overrides(user_text)
+        user_policy = _resolve_user_policy(db, project.id, task_id, payload["shots"])
+        user_constraints = user_policy["constraints"]
+        user_prohibitions = user_policy["prohibitions"]
+        gate_overrides = user_policy["overrides"]
         quality_eval = quality.evaluate_storyboard_quality(payload["shots"], policy=gate_overrides)
-        mismatch_errors = quality.motion_constraint_errors(payload["shots"], user_constraints)
+        mismatch_errors = (
+            quality.motion_constraint_errors(payload["shots"], user_constraints)
+            + quality.motion_prohibition_errors(payload["shots"], user_prohibitions)
+        )
         requires_user_decision = _enrich_user_conflicts(quality_eval["errors"], user_constraints)
         all_errors = mismatch_errors + list(quality_eval["errors"])
         if all_errors:
@@ -1709,6 +1807,7 @@ def save_revision(
                 quality_gate=quality_eval,
                 extra={
                     "user_constraints": user_constraints,
+                    "user_prohibitions": user_prohibitions,
                     "gate_overrides": gate_overrides,
                     "requires_user_decision": requires_user_decision,
                 },
@@ -1903,14 +2002,18 @@ def revise_shot(
         # P6.4: блокируют только жёсткие пороги плана. Явные требования пользователя
         # (тип движения/static) нельзя подменять ради гейта; явные разрешения
         # пользователя («разрешаю исключение...») снимают конкретное правило кодом.
-        user_text = _task_query_text(db, task_id)
-        user_constraints = quality.parse_motion_constraints(
-            user_text, payload["shots"], target_shot_id=shot_id,
+        user_policy = _resolve_user_policy(
+            db, project.id, task_id, payload["shots"], target_shot_id=shot_id,
         )
-        gate_overrides = quality.parse_gate_overrides(user_text)
+        user_constraints = user_policy["constraints"]
+        user_prohibitions = user_policy["prohibitions"]
+        gate_overrides = user_policy["overrides"]
         candidate_quality = quality.evaluate_storyboard_quality(payload["shots"], policy=gate_overrides)
         base_quality = quality.evaluate_storyboard_quality(base_doc.get("shots") or [])
-        mismatch_errors = quality.motion_constraint_errors(payload["shots"], user_constraints)
+        mismatch_errors = (
+            quality.motion_constraint_errors(payload["shots"], user_constraints)
+            + quality.motion_prohibition_errors(payload["shots"], user_prohibitions)
+        )
         requires_user_decision = _enrich_user_conflicts(candidate_quality["errors"], user_constraints)
         candidate_errors = mismatch_errors + list(candidate_quality["errors"])
         metric_regressions = quality.compare_metrics(base_quality["metrics"], candidate_quality["metrics"])
@@ -1942,6 +2045,7 @@ def revise_shot(
                     "metric_regressions": metric_regressions,
                     "version_rule": "thresholds_only",
                     "user_constraints": user_constraints,
+                    "user_prohibitions": user_prohibitions,
                     "gate_overrides": gate_overrides,
                     "requires_user_decision": requires_user_decision,
                 },
@@ -2036,6 +2140,7 @@ def revise_shot(
                 "metric_regressions": metric_regressions,
                 "version_rule": "thresholds_only",
                 "user_constraints": user_constraints,
+                "user_prohibitions": user_prohibitions,
                 "gate_overrides": gate_overrides,
                 "overrides_applied": candidate_quality.get("overrides_applied") or [],
             },
