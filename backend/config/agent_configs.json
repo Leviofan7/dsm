@@ -248,5 +248,19 @@
         "cinema-storyboard"
       ]
     }
+  },
+  "cinema_critic": {
+    "light": {
+      "models": [
+        "qwen2.5vl-vision"
+      ],
+      "extra_mcps": []
+    },
+    "heavy": {
+      "models": [
+        "qwen2.5vl-vision"
+      ],
+      "extra_mcps": []
+    }
   }
 }

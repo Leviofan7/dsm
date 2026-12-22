@@ -574,6 +574,69 @@ class CinemaStoryboardUserPolicy(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class CinemaStoryboardVariantSet(Base):
+    """P6.5: один цикл «3 варианта раскадровки → control-кадры → критик → выбор»."""
+
+    __tablename__ = "cinema_storyboard_variant_sets"
+
+    id = Column(String(40), primary_key=True)  # svs_...
+    project_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    task_id = Column(String(36), nullable=True, index=True)
+    conversation_id = Column(String(36), nullable=True, index=True)
+    brief = Column(Text, nullable=False, default="")
+    status = Column(String(30), nullable=False, default="planning", index=True)
+    # planning | control_rendering | judging | ready | failed
+    selected_variant_id = Column(String(40), nullable=True)  # выбор критика
+    user_selected_variant_id = Column(String(40), nullable=True)  # выбор пользователя
+    critic_result_json = Column(Text, nullable=True)
+    timings_json = Column(Text, nullable=True)
+    cost_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CinemaStoryboardVariant(Base):
+    """P6.5: один из трёх вариантов раскадровки с control-кадрами start/mid/end."""
+
+    __tablename__ = "cinema_storyboard_variants"
+    __table_args__ = (
+        UniqueConstraint("set_id", "variant_index", name="uq_storyboard_variant_index"),
+    )
+
+    id = Column(String(40), primary_key=True, default=lambda: f"svv_{uuid.uuid4().hex[:12]}")
+    set_id = Column(
+        String(40),
+        ForeignKey("cinema_storyboard_variant_sets.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    variant_index = Column(Integer, nullable=False)  # 1..3
+    title = Column(String(255), nullable=False, default="")
+    dramaturgy = Column(Text, nullable=False, default="")
+    logline = Column(Text, nullable=True)
+    visual_intent = Column(Text, nullable=True)
+    storyboard_json = Column(Text, nullable=False)
+    storyboard_hash = Column(String(64), nullable=False, index=True)
+    metrics_json = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, default="draft", index=True)
+    # draft | control_rendering | control_ready | control_failed
+    control_job_id = Column(String(64), nullable=True, index=True)
+    cinema_project_id = Column(String(40), nullable=True)
+    cinema_revision = Column(Integer, nullable=True)
+    control_frames_json = Column(Text, nullable=True)
+    contact_sheet_json = Column(Text, nullable=True)
+    control_artifacts_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class CinemaStoryboardRenderJob(Base):
     """P6.2: связь storyboard-версии (project/revision/hash) с заданием очереди Cinema."""
 

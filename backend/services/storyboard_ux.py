@@ -1057,6 +1057,12 @@ def _sync_and_build_project(
         or ((current_preview or {}).get("qa") or {}).get("note")
         if current_preview else None
     )
+    try:
+        from services import storyboard_variants as variants_service
+
+        variant_set = variants_service.latest_variant_set_dict(db, pid)
+    except Exception:  # noqa: BLE001 — P6.5 не должен ломать P6.3-UX
+        variant_set = None
     return {
         "project_id": pid,
         "status": project.status,
@@ -1075,6 +1081,7 @@ def _sync_and_build_project(
         "final_estimate": final_cap.get("estimated_time_note") or "время пока неизвестно",
         "quality_note": current_quality_note,
         "quality_gate": current_quality_gate,
+        "variant_set": variant_set,
         "capabilities": {
             "render_available": True,
             "phase": "P6.4-QG",

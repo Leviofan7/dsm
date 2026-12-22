@@ -169,6 +169,7 @@ def save_file(
     meta: dict[str, Any] | None = None,
     ref_type: str | None = None,
     ref_id: str | None = None,
+    dedup: bool = True,
 ) -> Artifact:
     """Кладёт файл на диск (sha-адресация = дедуп внутри задачи) и создаёт карточку."""
     digest = _sha256_bytes(data)
@@ -192,6 +193,7 @@ def save_file(
         meta=meta,
         ref_type=ref_type,
         ref_id=ref_id,
+        dedup=dedup,
     )
 
 

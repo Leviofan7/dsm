@@ -163,6 +163,56 @@ type Revision = {
   render_jobs?: RenderJob[]
 }
 
+type VariantFrame = {
+  artifact_id: string
+  title: string
+  url: string
+  frame: number
+  time_s: number
+  shot_id?: string | null
+  shot_index?: number | null
+  phase?: string | null
+  phase_label?: string | null
+}
+
+type Variant = {
+  id: string
+  variant_index: number
+  title: string
+  dramaturgy: string
+  logline?: string | null
+  visual_intent?: string | null
+  status: string
+  storyboard_hash?: string | null
+  metrics?: any
+  is_critic_recommended?: boolean
+  is_selected?: boolean
+  is_user_selected?: boolean
+  control_job_id?: string | null
+  control_frames?: VariantFrame[]
+  contact_sheet?: { artifact_id: string; title?: string; url: string; mime?: string | null; size_bytes?: number | null } | null
+  error?: string | null
+}
+
+type VariantSet = {
+  id: string
+  project_id: string
+  brief: string
+  status: string
+  recommended_variant_id?: string | null
+  recommended_variant_index?: number | null
+  selected_variant_id?: string | null
+  user_selected_variant_id?: string | null
+  critic_recommended_index?: number | null
+  critic_weak_spot?: string | null
+  critic?: any
+  variants: Variant[]
+  timings?: any
+  cost?: any
+  comparison?: any
+  error?: string | null
+}
+
 type Project = {
   project_id: string
   status: string
@@ -170,11 +220,13 @@ type Project = {
   latest_hash?: string | null
   title?: string | null
   original_request?: string | null
+  created_by_task_id?: string | null
   revisions: Revision[]
   proposals: Proposal[]
   active_proposal?: Proposal | null
   final_estimate?: string | null
   quality_note?: string | null
+  variant_set?: VariantSet | null
 }
 
 type ConversationStoryboard = {
@@ -398,6 +450,8 @@ function ProjectStoryboard({
   actionError,
   onPrefillInput,
   onRefresh,
+  onSelectVariant,
+  onStartVariants,
 }: {
   project: Project
   onDecide: (project: Project, proposal: Proposal) => void
@@ -405,6 +459,8 @@ function ProjectStoryboard({
   actionError: string | null
   onPrefillInput: (text: string) => void
   onRefresh: () => void
+  onSelectVariant: (project: Project, variantId: string) => void
+  onStartVariants: (project: Project) => void
 }) {
   const currentRevision = project.current_revision ?? project.revisions[project.revisions.length - 1]?.revision ?? 1
   const [selectedRevision, setSelectedRevision] = useState<number>(currentRevision)
@@ -516,6 +572,123 @@ function ProjectStoryboard({
       </header>
 
       <div className="space-y-4 p-4">
+        {project.variant_set ? (
+          <div className="rounded-xl border border-primary/25 bg-primary/5 p-3" data-testid="storyboard-variants">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Layers className="size-3.5 text-primary" /> Три варианта раскадровки
+                </div>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  Критик выбирает по контрольным кадрам (начало / середина / конец каждого плана).
+                  {project.variant_set.critic_recommended_index ? (
+                    <> Рекомендация: вариант {project.variant_set.critic_recommended_index}.</>
+                  ) : null}
+                  {project.variant_set.critic_weak_spot ? (
+                    <span className="block text-amber-700 dark:text-amber-300">
+                      Слабое место рекомендации: {project.variant_set.critic_weak_spot}
+                    </span>
+                  ) : null}
+                </p>
+              </div>
+              <span className="rounded-full bg-background/70 px-2 py-0.5 text-[11px] text-muted-foreground">
+                {project.variant_set.status}
+              </span>
+            </div>
+            <div className="mt-3 grid gap-3 md:grid-cols-3">
+              {(project.variant_set.variants || []).map((variant) => (
+                <div
+                  key={variant.id}
+                  className={cn(
+                    "overflow-hidden rounded-xl border bg-background/70",
+                    variant.is_selected ? "border-emerald-500/60 ring-2 ring-emerald-500/20" : "border-border",
+                  )}
+                  data-testid={`variant-card-${variant.variant_index}`}
+                >
+                  <div className="flex items-start justify-between gap-2 px-2.5 pt-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold">
+                        Вариант {variant.variant_index} · {variant.title}
+                      </div>
+                      <div className="mt-0.5 line-clamp-3 text-[10px] leading-relaxed text-muted-foreground">
+                        {variant.dramaturgy}
+                      </div>
+                    </div>
+                    {variant.is_critic_recommended && (
+                      <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-600">
+                        критик
+                      </span>
+                    )}
+                  </div>
+                  {variant.contact_sheet?.url ? (
+                    <a
+                      href={variant.contact_sheet.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-2 block overflow-hidden border-y border-border/70 bg-black"
+                      data-testid={`variant-contact-sheet-${variant.variant_index}`}
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={variant.contact_sheet.url}
+                        alt={`Вариант ${variant.variant_index}: начало/середина/конец`}
+                        className="aspect-[16/10] w-full object-cover"
+                      />
+                    </a>
+                  ) : (
+                    <div className="mt-2 flex aspect-[16/10] items-center justify-center border-y border-border/70 bg-muted/30 text-[11px] text-muted-foreground">
+                      {variant.status === "control_rendering" || variant.status === "draft"
+                        ? "Control-кадры готовятся…"
+                        : variant.error || "Нет контрольных кадров"}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 p-2.5">
+                    <Button
+                      size="sm"
+                      variant={variant.is_selected ? "default" : "outline"}
+                      onClick={() => onSelectVariant(project, variant.id)}
+                      disabled={busyId !== null || project.variant_set?.status !== "ready"}
+                      data-testid={`button-select-variant-${variant.variant_index}`}
+                    >
+                      {variant.is_selected ? "Выбран" : "Выбрать другой"}
+                    </Button>
+                    {variant.metrics ? (
+                      <span className="text-[10px] text-muted-foreground">
+                        motion {Number(variant.metrics.mean_motion_strength || 0).toFixed(2)} · key {Number(variant.metrics.min_key_intensity || 0).toFixed(2)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {project.variant_set.comparison ? (
+              <div className="mt-2 text-[11px] text-muted-foreground">
+                Время: 3 варианта {project.variant_set.comparison.three_variants?.time_s ?? "—"} c ·
+                в среднем на вариант {project.variant_set.comparison.one_variant_average?.time_s ?? "—"} c ·
+                стоимость: {project.variant_set.comparison.three_variants?.cost_usd ?? "—"} USD
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border/70 px-3 py-2 text-[11px] text-muted-foreground">
+            <span>Нужны три варианта с разной драматургией и критик по кадрам?</span>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onStartVariants(project)}
+              disabled={busyId !== null || project.status === "cancelled"}
+              data-testid="button-start-variants"
+            >
+              {busyId === `variants:${project.project_id}` ? (
+                <Loader2 className="mr-1 size-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="mr-1 size-3.5" />
+              )}
+              Сделать 3 варианта
+            </Button>
+          </div>
+        )}
+
         {archived && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
             <Layers className="size-3.5" />
@@ -1110,6 +1283,52 @@ export function StoryboardWorkspace({
     }
   }
 
+  async function startVariants(project: Project) {
+    if (!conversationId || busyId) return
+    setBusyId(`variants:${project.project_id}`)
+    setActionError(null)
+    try {
+      const res = await fetch(`/api/storyboard/projects/${project.project_id}/variants`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          task_id: project.created_by_task_id,
+          conversation_id: conversationId,
+        }),
+      })
+      const payload = await res.json()
+      if (!res.ok) throw new Error(payload?.detail?.error?.message || payload?.error || "Не удалось сделать 3 варианта")
+      await load()
+    } catch (e: any) {
+      setActionError(e?.message || "Не удалось сделать 3 варианта")
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  async function selectVariant(project: Project, variantId: string) {
+    if (!conversationId || busyId || !project.variant_set) return
+    setBusyId(`variant:${variantId}`)
+    setActionError(null)
+    try {
+      const eventId = typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? `variant:${variantId}:${crypto.randomUUID()}`
+        : `variant:${variantId}:${Date.now()}`
+      const res = await fetch(`/api/storyboard/variants/${project.variant_set.id}/select`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ variant_id: variantId, event_id: eventId }),
+      })
+      const payload = await res.json()
+      if (!res.ok) throw new Error(payload?.detail?.error?.message || payload?.error || "Не удалось выбрать вариант")
+      await load()
+    } catch (e: any) {
+      setActionError(e?.message || "Не удалось выбрать вариант")
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   if (!data || !Array.isArray(data.projects) || data.projects.length === 0) return null
 
   return (
@@ -1123,6 +1342,8 @@ export function StoryboardWorkspace({
           actionError={actionError}
           onPrefillInput={onPrefillInput}
           onRefresh={() => void load()}
+          onSelectVariant={(p, variantId) => void selectVariant(p, variantId)}
+          onStartVariants={(p) => void startVariants(p)}
         />
       ))}
       {error && (

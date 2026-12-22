@@ -93,10 +93,12 @@ class ModelEntry:
         env_key = provider_cfg.get("base_url_env")
         defaults = {
             "ollama": "http://localhost:11434",
+            "ollama_vision": "http://host.docker.internal:11435",
             "deepseek": "https://api.deepseek.com",
             "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
         }
-        self.base_url = os.getenv(env_key, defaults.get(self.provider_name, "")) if env_key else defaults.get(self.provider_name, "")
+        default_base = provider_cfg.get("base_url") or defaults.get(self.provider_name, "")
+        self.base_url = os.getenv(env_key, default_base) if env_key else default_base
 
         # Resolve api_key
         key_env = provider_cfg.get("api_key_env")
@@ -351,6 +353,7 @@ ROLE_DEFAULTS: dict[str, str] = {
     "tester": "light",
     "cinema_director": "light",
     "cinema_creative_director": "light",
+    "cinema_critic": "light",
     "cinema_writer": "light",
     "cinema_cinematographer": "light",
     "cinema_art_director": "light",

@@ -36,6 +36,8 @@ from models import (
     CinemaStoryboardQualityCheck,
     CinemaStoryboardRenderJob,
     CinemaStoryboardUserPolicy,
+    CinemaStoryboardVariant,
+    CinemaStoryboardVariantSet,
     CinemaStoryboardRevision,
     CinemaStoryboardUsage,
     ExecutionTrace,
@@ -1355,6 +1357,8 @@ def ensure_tables() -> None:
         CinemaStoryboardQualityCheck,
         CinemaStoryboardPreview,
         CinemaStoryboardUserPolicy,
+        CinemaStoryboardVariantSet,
+        CinemaStoryboardVariant,
         CinemaStoryboardRenderJob,
         CinemaStoryboardFinalApproval,
     ):

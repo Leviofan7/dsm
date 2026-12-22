@@ -166,6 +166,7 @@ def publish_preview(
     frames: list[int] | None = None,
     include_video: bool = False,
     title: str = "P6.2 storyboard",
+    dedup: bool = True,
 ) -> dict[str, Any]:
     """Публикует <=9 уменьшенных контрольных кадров (+ контактный лист/видео) в артефакты DSM."""
     from services import storyboard as sb
@@ -227,6 +228,7 @@ def publish_preview(
                         "cinema_profile": spec.profile,
                         **extra,
                     },
+                    dedup=dedup,
                 )
                 published.append({
                     "artifact_id": row.id,

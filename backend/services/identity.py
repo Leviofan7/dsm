@@ -41,6 +41,7 @@ NON_DELEGATABLE = frozenset({
     "cinema_cinematographer",
     "cinema_art_director",
     "cinema_editor_sound",
+    "cinema_critic",
 })
 
 #: Что система реально умеет. Сверено с реестром MCP-серверов (logs: 52 инструмента).
